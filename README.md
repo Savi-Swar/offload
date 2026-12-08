@@ -1,0 +1,37 @@
+# offload
+
+Run a heavy build or test command for one of my public repos on a free GitHub-hosted runner instead of my laptop.
+
+## Problem
+
+My laptop (M4, 16 GB RAM) runs four project sessions at once. Their builds and test suites compete for CPU and memory, and benchmarks need a quiet machine. Free cloud VMs were not an option today: Oracle's Always Free ARM pool in my home region is out of capacity, and I spend no money on compute. GitHub-hosted runners are free and unmetered for public repositories: x86 and ARM, 4 CPU / 16 GB each, up to 20 jobs at once.
+
+## Approach
+
+- `.github/workflows/run.yml` checks out `<repo>@<ref>` (a pushed commit of any public repo) and runs one bash command at the repo root, with a timeout. `uv` is installed; Rust, CMake, GCC, Python and Docker come with the runner image.
+- The job is green whenever the command ran, whatever its exit code. The exit code, run time and log go into the job summary and an artifact. A failing test is a result, not a red run that sends email.
+- `scripts/offload` dispatches the workflow, waits for it, downloads the log and exits with the command's own exit code, so it works like a local command.
+
+## Usage
+
+```bash
+offload Savi-Swar/storage-engine main 'cargo test --release'
+offload -a Savi-Swar/nanoserve 76373f3 'uv sync && uv run pytest -q'   # ARM runner
+offload -n -t 120 Savi-Swar/search-engine my-branch 'make bench'      # don't wait
+```
+
+Logs land in `~/Projects/.offload/<run id>/`. Polling defaults to every 120 s (`OFFLOAD_POLL`) to stay well inside the shared GitHub API budget.
+
+## Results
+
+The `selftest` workflow proves the contract on every push. A passing command reports rc 0. A failing command (`exit 3`) reports rc 3 while its job stays green. The ARM runner really is `aarch64`. The current status is on the Actions tab.
+
+## Limits
+
+- Only pushed commits travel. Local uncommitted changes don't.
+- Only public repos (private ones would need a token and use paid minutes).
+- Hosted runners are noisy neighbours: use them for builds, tests and correctness, never for timing results.
+- Each job is limited to about 6 hours, and the command timeout is capped at 340 minutes.
+- Anyone can read the logs, because the repo is public. Never run a command that prints a secret.
+
+MIT licensed.

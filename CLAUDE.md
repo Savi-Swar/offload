@@ -1,0 +1,9 @@
+# offload
+
+Runs one command for a public repo on a free GitHub-hosted runner. See README.md.
+
+- Run: `scripts/offload [-a] [-t MIN] [-n] <owner/repo> <ref> <cmd>` (also installed as ~/Projects/bin/offload)
+- Test: push; the `selftest` workflow checks rc 0, rc 3 with a green job, and the ARM runner
+- Lint: actionlint (in selftest); `zsh -n scripts/offload`
+- Architecture: `.github/workflows/run.yml` (workflow_dispatch + workflow_call) does the work; the helper dispatches, waits, downloads the artifact, and exits with the command's rc.
+- Rules: the run job must stay green whatever the command's rc (red runs email Savi). Never pass secrets; logs are public. Not for timing measurements.

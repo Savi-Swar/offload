@@ -1,0 +1,92 @@
+name: run
+# Run one shell command at a commit of a public repo on a free GitHub-hosted runner.
+# The job is green whenever the command ran (whatever its exit code), so a failing
+# test does not email a red run; the exit code is in the summary and the artifact.
+on:
+  workflow_dispatch:
+    inputs:
+      repo:
+        description: "owner/name of a public repo"
+        required: true
+      ref:
+        description: "commit SHA or branch"
+        required: true
+      cmd:
+        description: "bash command, run at the repo root"
+        required: true
+      runner:
+        description: "runner label"
+        type: choice
+        options: [ubuntu-24.04, ubuntu-24.04-arm]
+        default: ubuntu-24.04
+      timeout_min:
+        description: "command timeout in minutes (max 340)"
+        default: "60"
+      tag:
+        description: "label used to find the run"
+        default: ""
+  workflow_call:
+    inputs:
+      repo: { type: string, required: true }
+      ref: { type: string, required: true }
+      cmd: { type: string, required: true }
+      runner: { type: string, default: ubuntu-24.04 }
+      timeout_min: { type: string, default: "60" }
+      tag: { type: string, default: "" }
+    outputs:
+      rc:
+        value: ${{ jobs.run.outputs.rc }}
+
+run-name: "${{ inputs.tag || 'run' }} ${{ inputs.repo }}@${{ inputs.ref }}"
+permissions:
+  contents: read
+
+jobs:
+  run:
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 350
+    outputs:
+      rc: ${{ steps.run.outputs.rc }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.repo }}
+          ref: ${{ inputs.ref }}
+          fetch-depth: 0
+          submodules: recursive
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v6
+      - name: run command
+        id: run
+        env:
+          CMD: ${{ inputs.cmd }}
+          TMO: ${{ inputs.timeout_min }}
+          OUT: ${{ runner.temp }}/offload
+        run: |
+          set +e
+          mkdir -p "$OUT"
+          {
+            echo "repo ${{ inputs.repo }} commit $(git rev-parse HEAD)"
+            echo "runner $(uname -m) nproc $(nproc) mem $(free -g | awk '/Mem:/{print $2}')G"
+            echo "cmd: $CMD"
+            echo "---"
+          } | tee "$OUT/offload.log"
+          start=$(date +%s)
+          timeout --kill-after=30 "${TMO}m" bash -o pipefail -c "$CMD" 2>&1 | tee -a "$OUT/offload.log"
+          rc=${PIPESTATUS[0]}
+          secs=$(( $(date +%s) - start ))
+          echo "--- rc=$rc seconds=$secs" | tee -a "$OUT/offload.log"
+          printf '{"rc": %d, "seconds": %d, "commit": "%s"}\n' "$rc" "$secs" "$(git rev-parse HEAD)" > "$OUT/offload.json"
+          echo "rc=$rc" >> "$GITHUB_OUTPUT"
+          {
+            echo "### rc=$rc in ${secs}s"
+            echo '```'
+            tail -n 40 "$OUT/offload.log"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit 0
+      - uses: actions/upload-artifact@v4
+        with:
+          name: offload-${{ github.run_id }}-${{ inputs.tag || 'run' }}
+          path: ${{ runner.temp }}/offload/
+          retention-days: 7

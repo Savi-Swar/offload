@@ -1,0 +1,66 @@
+name: selftest
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: actionlint
+        run: |
+          bash <(curl -sSfL https://raw.githubusercontent.com/rhysd/actionlint/v1.7.7/scripts/download-actionlint.bash) 1.7.7
+          ./actionlint -color
+      - name: zsh syntax of the helper
+        run: sudo apt-get install -y -qq zsh >/dev/null && zsh -n scripts/offload
+
+  pass:
+    uses: ./.github/workflows/run.yml
+    with:
+      repo: ${{ github.repository }}
+      ref: ${{ github.sha }}
+      cmd: "test -f README.md && echo selftest-ok"
+      tag: selftest-pass
+  fail:
+    uses: ./.github/workflows/run.yml
+    with:
+      repo: ${{ github.repository }}
+      ref: ${{ github.sha }}
+      cmd: "echo about-to-fail; exit 3"
+      tag: selftest-fail
+  arm:
+    uses: ./.github/workflows/run.yml
+    with:
+      repo: ${{ github.repository }}
+      ref: ${{ github.sha }}
+      cmd: 'test "$(uname -m)" = aarch64 && echo arm-ok'
+      runner: ubuntu-24.04-arm
+      tag: selftest-arm
+
+  check:
+    needs: [pass, fail, arm]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: offload-*
+          path: out
+      - name: verdicts
+        env:
+          PASS_RC: ${{ needs.pass.outputs.rc }}
+          FAIL_RC: ${{ needs.fail.outputs.rc }}
+          ARM_RC: ${{ needs.arm.outputs.rc }}
+        run: |
+          set -eu
+          echo "pass=$PASS_RC fail=$FAIL_RC arm=$ARM_RC"
+          test "$PASS_RC" = 0
+          test "$FAIL_RC" = 3
+          test "$ARM_RC" = 0
+          grep -rq selftest-ok out
+          grep -rq about-to-fail out
+          grep -rq arm-ok out
+          grep -rq '"rc": 3' out
