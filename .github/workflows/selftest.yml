@@ -41,8 +41,16 @@ jobs:
       runner: ubuntu-24.04-arm
       tag: selftest-arm
 
+  badref:
+    uses: ./.github/workflows/run.yml
+    with:
+      repo: ${{ github.repository }}
+      ref: no-such-branch-offload-selftest
+      cmd: "echo should-not-run"
+      tag: selftest-badref
+
   check:
-    needs: [pass, fail, arm]
+    needs: [pass, fail, arm, badref]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/download-artifact@v4
@@ -54,12 +62,15 @@ jobs:
           PASS_RC: ${{ needs.pass.outputs.rc }}
           FAIL_RC: ${{ needs.fail.outputs.rc }}
           ARM_RC: ${{ needs.arm.outputs.rc }}
+          BADREF_RC: ${{ needs.badref.outputs.rc }}
         run: |
           set -eu
-          echo "pass=$PASS_RC fail=$FAIL_RC arm=$ARM_RC"
+          echo "pass=$PASS_RC fail=$FAIL_RC arm=$ARM_RC badref=$BADREF_RC"
           test "$PASS_RC" = 0
           test "$FAIL_RC" = 3
           test "$ARM_RC" = 0
+          test "$BADREF_RC" = 128
+          if grep -rq should-not-run out; then exit 1; fi
           grep -rq selftest-ok out
           grep -rq about-to-fail out
           grep -rq arm-ok out

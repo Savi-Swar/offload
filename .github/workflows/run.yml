@@ -46,18 +46,34 @@ jobs:
     runs-on: ${{ inputs.runner }}
     timeout-minutes: 350
     outputs:
-      rc: ${{ steps.run.outputs.rc }}
+      rc: ${{ steps.result.outputs.rc }}
     steps:
       - uses: actions/checkout@v4
+        id: checkout
+        continue-on-error: true
         with:
           repository: ${{ inputs.repo }}
           ref: ${{ inputs.ref }}
           fetch-depth: 0
           submodules: recursive
           persist-credentials: false
+      - name: checkout failed
+        id: nocheckout
+        if: steps.checkout.outcome != 'success'
+        env:
+          OUT: ${{ runner.temp }}/offload
+        run: |
+          # Bad ref or private repo: report rc 128 as data and keep the job green.
+          mkdir -p "$OUT"
+          echo "checkout of ${{ inputs.repo }}@${{ inputs.ref }} failed (ref not found, or repo not public)" | tee "$OUT/offload.log"
+          printf '{"rc": 128, "seconds": 0, "commit": ""}\n' > "$OUT/offload.json"
+          echo "rc=128" >> "$GITHUB_OUTPUT"
+          echo "### rc=128: checkout of ${{ inputs.repo }}@${{ inputs.ref }} failed" >> "$GITHUB_STEP_SUMMARY"
       - uses: astral-sh/setup-uv@v6
+        if: steps.checkout.outcome == 'success'
       - name: run command
         id: run
+        if: steps.checkout.outcome == 'success'
         env:
           CMD: ${{ inputs.cmd }}
           TMO: ${{ inputs.timeout_min }}
@@ -85,6 +101,14 @@ jobs:
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
           exit 0
+      - name: result
+        id: result
+        if: always()
+        env:
+          OUT: ${{ runner.temp }}/offload
+        run: |
+          rc=$(sed -E 's/.*"rc": ([0-9]+).*/\1/' "$OUT/offload.json")
+          echo "rc=$rc" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v4
         with:
           name: offload-${{ github.run_id }}-${{ inputs.tag || 'run' }}

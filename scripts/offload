@@ -11,6 +11,7 @@
 # ~/Projects/.offload/<run id>/, prints its tail, and exits with the command's own exit code.
 # The workflow run itself is green whatever the command's exit code, so failures don't email.
 set -u
+setopt extendedglob
 runner=ubuntu-24.04 tmo=60 wait=1
 while getopts "at:n" o; do
   case $o in
@@ -27,6 +28,13 @@ cmd="$*"
 OFFLOAD_REPO=${OFFLOAD_REPO:-Savi-Swar/offload}
 poll=${OFFLOAD_POLL:-120}
 tag="o$(date +%s)$$"
+
+# Pin the ref to a full commit SHA. actions/checkout cannot fetch a short SHA, and a
+# pinned SHA means the run tests exactly the commit that was meant, even if a branch moves.
+sha=$(gh api "repos/$repo/commits/$ref" -q .sha 2>/dev/null)
+[[ $sha == [0-9a-f](#c40) ]] || { print -u2 "offload: $repo has no pushed commit or branch '$ref'"; exit 2; }
+[[ $ref == $sha ]] || print -u2 "offload: $ref -> $sha"
+ref=$sha
 
 gh workflow run run.yml -R "$OFFLOAD_REPO" -f repo="$repo" -f ref="$ref" -f cmd="$cmd" \
   -f runner="$runner" -f timeout_min="$tmo" -f tag="$tag" || exit 70
