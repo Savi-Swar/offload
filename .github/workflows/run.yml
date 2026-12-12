@@ -17,7 +17,7 @@ on:
       runner:
         description: "runner label"
         type: choice
-        options: [ubuntu-24.04, ubuntu-24.04-arm]
+        options: [ubuntu-24.04, ubuntu-24.04-arm, ubuntu-latest, ubuntu-26.04, ubuntu-26.04-arm]
         default: ubuntu-24.04
       timeout_min:
         description: "command timeout in minutes (max 340)"
