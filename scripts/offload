@@ -1,8 +1,12 @@
 #!/bin/zsh
 # offload: run a heavy command on a free GitHub-hosted runner instead of this Mac.
 #
-#   offload [-a] [-t MIN] [-n] <owner/repo> <ref> <command...>
+#   offload [-a | -L | -r LABEL] [-t MIN] [-n] <owner/repo> <ref> <command...>
 #     -a      ARM runner (ubuntu-24.04-arm) instead of x86 (ubuntu-24.04); both 4 CPU / 16 GB
+#     -L      ubuntu-latest: the label every repo's CI uses. Use it for CI-equivalent runs,
+#             since ubuntu-latest moved to 26.04 (GCC warnings differ from 24.04).
+#     -r LABEL  one of the labels listed in run.yml (ubuntu-24.04[-arm], ubuntu-26.04[-arm], ubuntu-latest)
+#             The default stays ubuntu-24.04 so in-flight measurement series keep one OS.
 #     -t MIN  command timeout in minutes (default 60, max 340)
 #     -n      don't wait: print the run URL and exit
 #
@@ -13,16 +17,19 @@
 set -u
 setopt extendedglob
 runner=ubuntu-24.04 tmo=60 wait=1
-while getopts "at:n" o; do
+while getopts "aLr:t:n" o; do
   case $o in
     a) runner=ubuntu-24.04-arm ;;
+    L) runner=ubuntu-latest ;;
+    r) runner=$OPTARG
+       [[ $runner == (ubuntu-24.04|ubuntu-24.04-arm|ubuntu-latest|ubuntu-26.04|ubuntu-26.04-arm) ]] || { print -u2 "offload: unknown runner '$runner'"; exit 2; } ;;
     t) tmo=$OPTARG ;;
     n) wait=0 ;;
-    *) sed -n '2,12p' "$0"; exit 2 ;;
+    *) sed -n '2,16p' "$0"; exit 2 ;;
   esac
 done
 shift $((OPTIND - 1))
-(( $# >= 3 )) || { sed -n '2,12p' "$0"; exit 2; }
+(( $# >= 3 )) || { sed -n '2,16p' "$0"; exit 2; }
 repo=$1 ref=$2; shift 2
 cmd="$*"
 OFFLOAD_REPO=${OFFLOAD_REPO:-Savi-Swar/offload}
