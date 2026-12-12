@@ -21,14 +21,15 @@ while getopts "aLr:t:n" o; do
   case $o in
     a) runner=ubuntu-24.04-arm ;;
     L) runner=ubuntu-latest ;;
-    r) runner=$OPTARG ;;
+    r) runner=$OPTARG
+       [[ $runner == (ubuntu-24.04|ubuntu-24.04-arm|ubuntu-latest|ubuntu-26.04|ubuntu-26.04-arm) ]] || { print -u2 "offload: unknown runner '$runner'"; exit 2; } ;;
     t) tmo=$OPTARG ;;
     n) wait=0 ;;
-    *) sed -n '2,15p' "$0"; exit 2 ;;
+    *) sed -n '2,16p' "$0"; exit 2 ;;
   esac
 done
 shift $((OPTIND - 1))
-(( $# >= 3 )) || { sed -n '2,15p' "$0"; exit 2; }
+(( $# >= 3 )) || { sed -n '2,16p' "$0"; exit 2; }
 repo=$1 ref=$2; shift 2
 cmd="$*"
 OFFLOAD_REPO=${OFFLOAD_REPO:-Savi-Swar/offload}
