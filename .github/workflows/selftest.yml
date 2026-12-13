@@ -55,7 +55,7 @@ jobs:
     with:
       repo: ${{ github.repository }}
       ref: ${{ github.sha }}
-      cmd: 'sudo sh -c "echo rootfile-ok > \"$OUT/rootfile.txt\"; chmod 600 \"$OUT/rootfile.txt\""; echo wrote-rootfile'
+      cmd: 'sudo sh -c "mkdir -m 700 \"$OUT/sub\"; echo root""file-ok > \"$OUT/sub/rootfile.txt\"; chmod 600 \"$OUT/sub/rootfile.txt\""; echo wrote-rootfile'
       tag: selftest-rootfile
 
   check:
@@ -81,7 +81,7 @@ jobs:
           test "$ARM_RC" = 0
           test "$BADREF_RC" = 128
           test "$ROOTFILE_RC" = 0
-          grep -rq rootfile-ok out
+          grep -qx rootfile-ok out/offload-*-selftest-rootfile/sub/rootfile.txt
           if grep -rq should-not-run out; then exit 1; fi
           grep -rq selftest-ok out
           grep -rq about-to-fail out

@@ -116,9 +116,10 @@ jobs:
         env:
           OUT: ${{ runner.temp }}/offload
         run: |
-          sudo -n chown -R "$(id -u):$(id -g)" "$OUT" 2>/dev/null || true
+          sudo -n chown -hR "$(id -u):$(id -g)" "$OUT" 2>/dev/null || true
           chmod -R u+rwX,a+rX "$OUT" || true
       - uses: actions/upload-artifact@v4
+        if: always()
         with:
           name: offload-${{ github.run_id }}-${{ inputs.tag || 'run' }}
           path: ${{ runner.temp }}/offload/
