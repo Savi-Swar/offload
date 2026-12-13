@@ -109,6 +109,15 @@ jobs:
         run: |
           rc=$(sed -E 's/.*"rc": ([0-9]+).*/\1/' "$OUT/offload.json")
           echo "rc=$rc" >> "$GITHUB_OUTPUT"
+      - name: make results readable
+        # (2026-12-13 control) A root-owned file in $OUT (e.g. from `sudo perf record -o $OUT/...`)
+        # made upload-artifact fail with EACCES, turning the run red and losing every result.
+        if: always()
+        env:
+          OUT: ${{ runner.temp }}/offload
+        run: |
+          sudo -n chown -R "$(id -u):$(id -g)" "$OUT" 2>/dev/null || true
+          chmod -R u+rwX,a+rX "$OUT" || true
       - uses: actions/upload-artifact@v4
         with:
           name: offload-${{ github.run_id }}-${{ inputs.tag || 'run' }}
