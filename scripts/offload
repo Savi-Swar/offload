@@ -39,6 +39,7 @@ if [[ ${1:-} == wait ]]; then
   [[ $# == 2 && $2 == <-> ]] || { print -u2 "offload: usage: offload wait <run id>"; exit 2; }
   id=$2
   url="https://github.com/$OFFLOAD_REPO/actions/runs/$id"
+  gh run view "$id" -R "$OFFLOAD_REPO" --json status >/dev/null || { print -u2 "offload: no run $id in $OFFLOAD_REPO"; exit 2; }
 else
 (( $# >= 3 )) || { sed -n '2,20p' "$0"; exit 2; }
 repo=$1 ref=$2; shift 2
@@ -68,19 +69,35 @@ print -u2 "offload: $repo@$ref on $runner -> $url"
 (( wait )) || { print "$url"; print -u2 "offload: the run goes green whatever the command returns; judge it with: offload wait $id"; exit 0; }
 fi
 
+fails=0
 while :; do
-  st=$(gh run view "$id" -R "$OFFLOAD_REPO" --json status,conclusion -q '"\(.status) \(.conclusion)"')
-  [[ $st == completed* ]] && break
+  if st=$(gh run view "$id" -R "$OFFLOAD_REPO" --json status,conclusion -q '"\(.status) \(.conclusion)"'); then
+    fails=0
+    [[ $st == completed* ]] && break
+  elif (( ++fails >= 3 )); then
+    print -u2 "offload: 3 status checks in a row failed; giving up on $url (rerun: offload wait $id)"
+    exit 70
+  fi
   sleep "$poll"
 done
 
+# Download into a fresh directory and swap it in only when complete, so a repeat or an
+# interrupted earlier download never leaves a stale or half-filled log to be read.
 dir=~/Projects/.offload/$id
-mkdir -p "$dir"
-gh run download "$id" -R "$OFFLOAD_REPO" -D "$dir" >/dev/null 2>&1
+mkdir -p ~/Projects/.offload
+tmp=$(mktemp -d "$dir.dl.XXXXXX")
+if ! gh run download "$id" -R "$OFFLOAD_REPO" -D "$tmp" >/dev/null 2>"$tmp.err"; then
+  print -u2 "offload: run $st, artifact download failed (expired, or setup failed before the command ran?): $url"
+  sed 's/^/  gh: /' "$tmp.err" >&2
+  rm -rf -- "$tmp" "$tmp.err"
+  exit 70
+fi
+rm -f -- "$tmp.err"
+rm -rf -- "$dir" && mv -- "$tmp" "$dir"
 log=$(print -l $dir/**/offload.log(N) | head -1)
 json=$(print -l $dir/**/offload.json(N) | head -1)
 if [[ -z $log || -z $json ]]; then
-  print -u2 "offload: run $st, no log artifact (setup failed before the command ran?): $url"
+  print -u2 "offload: run $st, no offload.log/offload.json in its artifact: $url"
   exit 70
 fi
 tail -n ${OFFLOAD_TAIL:-60} "$log"
