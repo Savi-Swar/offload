@@ -10,6 +10,10 @@
 #     -t MIN  command timeout in minutes (default 60, max 340)
 #     -n      don't wait: print the run URL and exit
 #
+#   offload wait <run id>
+#     Wait for a run dispatched with -n, download its log and exit with the command's rc.
+#     Use this (or the rc in offload.json) to judge a run: its green conclusion is NOT the result.
+#
 # The ref must be pushed (a SHA or branch on GitHub); local uncommitted changes don't travel.
 # Waits for the run (polling every OFFLOAD_POLL seconds, default 120), downloads the log to
 # ~/Projects/.offload/<run id>/, prints its tail, and exits with the command's own exit code.
@@ -25,15 +29,20 @@ while getopts "aLr:t:n" o; do
        [[ $runner == (ubuntu-24.04|ubuntu-24.04-arm|ubuntu-latest|ubuntu-26.04|ubuntu-26.04-arm) ]] || { print -u2 "offload: unknown runner '$runner'"; exit 2; } ;;
     t) tmo=$OPTARG ;;
     n) wait=0 ;;
-    *) sed -n '2,16p' "$0"; exit 2 ;;
+    *) sed -n '2,20p' "$0"; exit 2 ;;
   esac
 done
 shift $((OPTIND - 1))
-(( $# >= 3 )) || { sed -n '2,16p' "$0"; exit 2; }
-repo=$1 ref=$2; shift 2
-cmd="$*"
 OFFLOAD_REPO=${OFFLOAD_REPO:-Savi-Swar/offload}
 poll=${OFFLOAD_POLL:-120}
+if [[ ${1:-} == wait ]]; then
+  [[ $# == 2 && $2 == <-> ]] || { print -u2 "offload: usage: offload wait <run id>"; exit 2; }
+  id=$2
+  url="https://github.com/$OFFLOAD_REPO/actions/runs/$id"
+else
+(( $# >= 3 )) || { sed -n '2,20p' "$0"; exit 2; }
+repo=$1 ref=$2; shift 2
+cmd="$*"
 tag="o$(date +%s)$$"
 
 # Pin the ref to a full commit SHA. actions/checkout cannot fetch a short SHA, and a
@@ -56,7 +65,8 @@ done
 [[ -n $id ]] || { print -u2 "offload: dispatched but could not find run $tag"; exit 70; }
 url="https://github.com/$OFFLOAD_REPO/actions/runs/$id"
 print -u2 "offload: $repo@$ref on $runner -> $url"
-(( wait )) || { print "$url"; exit 0; }
+(( wait )) || { print "$url"; print -u2 "offload: the run goes green whatever the command returns; judge it with: offload wait $id"; exit 0; }
+fi
 
 while :; do
   st=$(gh run view "$id" -R "$OFFLOAD_REPO" --json status,conclusion -q '"\(.status) \(.conclusion)"')
