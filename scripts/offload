@@ -85,10 +85,11 @@ done
 # interrupted earlier download never leaves a stale or half-filled log to be read.
 dir=~/Projects/.offload/$id
 mkdir -p ~/Projects/.offload
-tmp=$(mktemp -d "$dir.dl.XXXXXX")
+tmp=$(mktemp -d "$dir.dl.XXXXXX") && [[ -n $tmp ]] || { print -u2 "offload: cannot make a download directory beside $dir"; exit 70; }
 if ! gh run download "$id" -R "$OFFLOAD_REPO" -D "$tmp" >/dev/null 2>"$tmp.err"; then
   print -u2 "offload: run $st, artifact download failed (expired, or setup failed before the command ran?): $url"
   sed 's/^/  gh: /' "$tmp.err" >&2
+  [[ -e $dir ]] && print -u2 "offload: an earlier download of this run is kept in $dir (its offload.json has the rc)"
   rm -rf -- "$tmp" "$tmp.err"
   exit 70
 fi
@@ -102,5 +103,7 @@ if [[ -z $log || -z $json ]]; then
 fi
 tail -n ${OFFLOAD_TAIL:-60} "$log"
 rc=$(sed -E 's/.*"rc": ([0-9]+).*/\1/' "$json")
+# A missing or unreadable rc must never read as a pass.
+[[ $rc == <-> ]] || { print -u2 "offload: no numeric rc in $json; treat the run as failed: $url"; exit 70; }
 print -u2 "offload: rc=$rc log=$log"
 exit "$rc"
