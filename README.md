@@ -18,7 +18,10 @@ My laptop (M4, 16 GB RAM) runs four project sessions at once. Their builds and t
 offload Savi-Swar/storage-engine main 'cargo test --release'
 offload -a Savi-Swar/nanoserve 76373f3 'uv sync && uv run pytest -q'   # ARM runner
 offload -n -t 120 Savi-Swar/search-engine my-branch 'make bench'      # don't wait
+offload wait 49358615729                                              # later: wait, fetch the log, exit with the command's rc
 ```
+
+A run's green conclusion is not its result. Judge a run dispatched with `-n` by `offload wait <run id>` or by the `rc` in its `offload.json`, never by the Actions status.
 
 Logs land in `~/Projects/.offload/<run id>/`. Polling defaults to every 120 s (`OFFLOAD_POLL`) to stay well inside the shared GitHub API budget.
 

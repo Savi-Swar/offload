@@ -10,6 +10,10 @@
 #     -t MIN  command timeout in minutes (default 60, max 340)
 #     -n      don't wait: print the run URL and exit
 #
+#   offload wait <run id>
+#     Wait for a run dispatched with -n, download its log and exit with the command's rc.
+#     Use this (or the rc in offload.json) to judge a run: its green conclusion is NOT the result.
+#
 # The ref must be pushed (a SHA or branch on GitHub); local uncommitted changes don't travel.
 # Waits for the run (polling every OFFLOAD_POLL seconds, default 120), downloads the log to
 # ~/Projects/.offload/<run id>/, prints its tail, and exits with the command's own exit code.
@@ -25,15 +29,21 @@ while getopts "aLr:t:n" o; do
        [[ $runner == (ubuntu-24.04|ubuntu-24.04-arm|ubuntu-latest|ubuntu-26.04|ubuntu-26.04-arm) ]] || { print -u2 "offload: unknown runner '$runner'"; exit 2; } ;;
     t) tmo=$OPTARG ;;
     n) wait=0 ;;
-    *) sed -n '2,16p' "$0"; exit 2 ;;
+    *) sed -n '2,20p' "$0"; exit 2 ;;
   esac
 done
 shift $((OPTIND - 1))
-(( $# >= 3 )) || { sed -n '2,16p' "$0"; exit 2; }
-repo=$1 ref=$2; shift 2
-cmd="$*"
 OFFLOAD_REPO=${OFFLOAD_REPO:-Savi-Swar/offload}
 poll=${OFFLOAD_POLL:-120}
+if [[ ${1:-} == wait ]]; then
+  [[ $# == 2 && $2 == <-> ]] || { print -u2 "offload: usage: offload wait <run id>"; exit 2; }
+  id=$2
+  url="https://github.com/$OFFLOAD_REPO/actions/runs/$id"
+  gh run view "$id" -R "$OFFLOAD_REPO" --json status >/dev/null || { print -u2 "offload: no run $id in $OFFLOAD_REPO"; exit 2; }
+else
+(( $# >= 3 )) || { sed -n '2,20p' "$0"; exit 2; }
+repo=$1 ref=$2; shift 2
+cmd="$*"
 tag="o$(date +%s)$$"
 
 # Pin the ref to a full commit SHA. actions/checkout cannot fetch a short SHA, and a
@@ -56,24 +66,44 @@ done
 [[ -n $id ]] || { print -u2 "offload: dispatched but could not find run $tag"; exit 70; }
 url="https://github.com/$OFFLOAD_REPO/actions/runs/$id"
 print -u2 "offload: $repo@$ref on $runner -> $url"
-(( wait )) || { print "$url"; exit 0; }
+(( wait )) || { print "$url"; print -u2 "offload: the run goes green whatever the command returns; judge it with: offload wait $id"; exit 0; }
+fi
 
+fails=0
 while :; do
-  st=$(gh run view "$id" -R "$OFFLOAD_REPO" --json status,conclusion -q '"\(.status) \(.conclusion)"')
-  [[ $st == completed* ]] && break
+  if st=$(gh run view "$id" -R "$OFFLOAD_REPO" --json status,conclusion -q '"\(.status) \(.conclusion)"'); then
+    fails=0
+    [[ $st == completed* ]] && break
+  elif (( ++fails >= 3 )); then
+    print -u2 "offload: 3 status checks in a row failed; giving up on $url (rerun: offload wait $id)"
+    exit 70
+  fi
   sleep "$poll"
 done
 
+# Download into a fresh directory and swap it in only when complete, so a repeat or an
+# interrupted earlier download never leaves a stale or half-filled log to be read.
 dir=~/Projects/.offload/$id
-mkdir -p "$dir"
-gh run download "$id" -R "$OFFLOAD_REPO" -D "$dir" >/dev/null 2>&1
+mkdir -p ~/Projects/.offload
+tmp=$(mktemp -d "$dir.dl.XXXXXX") && [[ -n $tmp ]] || { print -u2 "offload: cannot make a download directory beside $dir"; exit 70; }
+if ! gh run download "$id" -R "$OFFLOAD_REPO" -D "$tmp" >/dev/null 2>"$tmp.err"; then
+  print -u2 "offload: run $st, artifact download failed (expired, or setup failed before the command ran?): $url"
+  sed 's/^/  gh: /' "$tmp.err" >&2
+  [[ -e $dir ]] && print -u2 "offload: an earlier download of this run is kept in $dir (its offload.json has the rc)"
+  rm -rf -- "$tmp" "$tmp.err"
+  exit 70
+fi
+rm -f -- "$tmp.err"
+rm -rf -- "$dir" && mv -- "$tmp" "$dir"
 log=$(print -l $dir/**/offload.log(N) | head -1)
 json=$(print -l $dir/**/offload.json(N) | head -1)
 if [[ -z $log || -z $json ]]; then
-  print -u2 "offload: run $st, no log artifact (setup failed before the command ran?): $url"
+  print -u2 "offload: run $st, no offload.log/offload.json in its artifact: $url"
   exit 70
 fi
 tail -n ${OFFLOAD_TAIL:-60} "$log"
 rc=$(sed -E 's/.*"rc": ([0-9]+).*/\1/' "$json")
+# A missing or unreadable rc must never read as a pass.
+[[ $rc == <-> ]] || { print -u2 "offload: no numeric rc in $json; treat the run as failed: $url"; exit 70; }
 print -u2 "offload: rc=$rc log=$log"
 exit "$rc"
