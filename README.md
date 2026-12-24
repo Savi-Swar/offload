@@ -50,3 +50,4 @@ Limits:
 - **Recent runs only:** only the latest 100 `run.yml` runs are counted (today that covers about 10 hours).
 - **Interrupted dispatch:** a signal between the dispatch call and the run being listed releases the lock before the run can be counted.
 - **Other workflows:** `selftest` runs and other `workflow_call` runs aren't counted.
+- **No timeout:** a hung `gh` call inside the lock blocks other dispatchers on this Mac until their own wait runs out (they then exit 75 saying the lock stayed held).
