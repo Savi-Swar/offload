@@ -11,8 +11,12 @@
 #     -n      don't wait: print the run URL and exit
 #
 #   In-flight cap: before dispatching, offload counts this repo's queued + running run.yml
-#   runs and waits while OFFLOAD_MAX (default 10) or more are in flight, checking every 60 s
-#   for up to OFFLOAD_CAP_WAIT minutes (default 60), then exits 75. A kernel lock (flock on
+#   runs and waits while OFFLOAD_MAX (default 6) or more are in flight, checking every 60 s
+#   for up to OFFLOAD_CAP_WAIT minutes (default 60), then exits 75. Burst: up to OFFLOAD_BURST
+#   (default 10) may run while no CI run is queued in the owner's recently pushed repos, so the
+#   extra slots never take runners CI is waiting for (account limit is 20 jobs; 2026-12-24).
+#   That check is cached for OFFLOAD_IDLE_TTL seconds (default 120) and fails closed.
+#   Setting OFFLOAD_MAX alone turns the burst off (OFFLOAD_BURST then defaults to it). A kernel lock (flock on
 #   ~/Projects/.offload/.dispatch.flock) is held from the count until the new run is listed,
 #   so two sessions dispatching in the same minute cannot both read the same count.
 #
@@ -73,10 +77,33 @@ sha=$(gh api "repos/$repo/commits/$ref" -q .sha 2>/dev/null)
 [[ $ref == $sha ]] || print -u2 "offload: $ref -> $sha"
 ref=$sha
 
-# In-flight cap (BENCH-PROTOCOL: at most 10 offload runs at once; 6 until 2026-12-24), enforced here so that
-# sessions dispatching in the same minute cannot overshoot it (Verifier 1, 2026-12-24).
-cap=${OFFLOAD_MAX:-10} capwait=${OFFLOAD_CAP_WAIT:-60}
-[[ $cap == <1-> && $capwait == <-> ]] || { print -u2 "offload: OFFLOAD_MAX must be >= 1 and OFFLOAD_CAP_WAIT a number of minutes"; exit 2; }
+# In-flight cap (BENCH-PROTOCOL: 6 offload runs at once, up to 10 while no CI run is queued),
+# enforced here so that sessions dispatching in the same minute cannot overshoot it (Verifier 1, 2026-12-24).
+cap=${OFFLOAD_MAX:-6} capwait=${OFFLOAD_CAP_WAIT:-60}
+if [[ -n ${OFFLOAD_MAX:-} ]]; then burst=${OFFLOAD_BURST:-$cap}; else burst=${OFFLOAD_BURST:-10}; fi
+idlettl=${OFFLOAD_IDLE_TTL:-120}
+[[ $cap == <1-> && $capwait == <-> && $burst == <1-> && $idlettl == <-> ]] || { print -u2 "offload: OFFLOAD_MAX and OFFLOAD_BURST must be >= 1, OFFLOAD_CAP_WAIT minutes, OFFLOAD_IDLE_TTL seconds"; exit 2; }
+(( burst < cap )) && burst=$cap
+# ci_idle: 0 when no workflow run is queued in the owner's 8 most recently pushed repos (a queued
+# run means CI is waiting for a runner). Called only under the dispatch flock, so the cache file
+# is never written by two dispatchers at once. Any failed call counts as busy (fail closed).
+idlef=~/Projects/.offload/.ci-idle
+ci_idle() {
+  local now=$(date +%s) t v r q repos
+  if [[ -r $idlef ]] && read -r t v < $idlef && [[ $t == <-> ]] && (( now - t < idlettl )); then
+    [[ $v == idle ]]; return
+  fi
+  v=busy
+  if repos=$(gh api "users/${OFFLOAD_REPO%%/*}/repos?sort=pushed&per_page=8" -q '.[].full_name' 2>/dev/null) && [[ -n $repos ]]; then
+    v=idle
+    for r in ${(f)repos}; do
+      q=$(gh run list -R "$r" -s queued -L 20 --json databaseId -q length 2>/dev/null)
+      [[ $q == 0 ]] || { v=busy; break; }
+    done
+  fi
+  print "$now $v" > $idlef
+  [[ $v == idle ]]
+}
 # A kernel flock, not a lock file: the kernel drops it when the holder exits or is killed,
 # so there is no stale lock, no takeover and no question of whose lock is on disk.
 lockf=~/Projects/.offload/.dispatch.flock
@@ -90,7 +117,9 @@ while :; do
     if n=$(gh run list -R "$OFFLOAD_REPO" -w run.yml -L 100 --json status \
              -q '[.[] | select(.status != "completed")] | length' 2>/dev/null) && [[ $n == [0-9]## ]]; then
       (( n < cap )) && break
-      print -u2 "offload: $n runs in flight (cap $cap); waiting"
+      (( n < burst )) && ci_idle && break
+      if (( n < burst )); then print -u2 "offload: $n runs in flight (cap $cap; burst to $burst only while no CI run is queued); waiting"
+      else print -u2 "offload: $n runs in flight (cap $burst); waiting"; fi
     else
       print -u2 "offload: could not count in-flight runs; waiting (never dispatch blind)"
     fi

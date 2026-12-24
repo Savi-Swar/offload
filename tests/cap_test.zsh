@@ -2,18 +2,22 @@
 # Tests the in-flight cap gate in scripts/offload with a stub gh (no network).
 # Run: zsh tests/cap_test.zsh   (exit 0 = all pass)
 set -u
+# An exported setting would make the default checks test the variable, not the default.
+unset OFFLOAD_MAX OFFLOAD_BURST OFFLOAD_IDLE_TTL OFFLOAD_CAP_WAIT OFFLOAD_CAP_POLL
 here=${0:A:h}; helper=$here/../scripts/offload
 fails=0
 check() { if eval "$2"; then print "ok   $1"; else print "FAIL $1"; fails=$((fails+1)); fi }
 
 setup() {
   T=$(mktemp -d); mkdir -p $T/bin $T/home
-  print 0 > $T/count; : > $T/dispatched
+  print 0 > $T/count; print 0 > $T/queued; : > $T/dispatched
   cat > $T/bin/gh <<STUB
 #!/bin/zsh
 T=$T
 case "\$*" in
+  *"api users/"*repos*) print x >> \$T/repocalls; [[ -f \$T/repofail ]] && exit 1; print o/a; print o/b ;;
   api*) print 0123456789abcdef0123456789abcdef01234567 ;;
+  *"run list"*"-s queued"*) print x >> \$T/queuedcalls; cat \$T/queued ;;
   *"run list"*"--json status"*) print x >> \$T/countcalls; [[ -f \$T/countfail ]] && exit 1; [[ -f \$T/countempty ]] && exit 0; cat \$T/count ;;
   *"run view"*) print x >> \$T/viewcalls; print "in_progress null" ;;
   # Like GitHub, a dispatched run only shows up in the in-flight count once it is listed.
@@ -36,9 +40,38 @@ OFFLOAD_CAP_WAIT=0 run; rc=$?
 check "below the cap dispatches" '(( rc == 0 )) && [[ $(wc -l < $T/dispatched) -eq 1 ]]'
 check "lock released after dispatch" 'lockfree'
 
+setup; print 5 > $T/count; print 3 > $T/queued
+OFFLOAD_CAP_WAIT=0 run; rc=$?
+check "below the base cap of 6 dispatches without asking about CI" '(( rc == 0 )) && [[ $(wc -l < $T/dispatched) -eq 1 && ! -e $T/queuedcalls && ! -e $T/repocalls ]]'
+
+setup; print 6 > $T/count; print 1 > $T/queued
+OFFLOAD_CAP_WAIT=0 run; rc=$?
+check "at the base cap with a CI run queued exits 75" '(( rc == 75 )) && [[ ! -s $T/dispatched ]]'
+check "busy message names the burst rule" 'grep -q "burst to 10 only while no CI run is queued" $T/err'
+
+setup; print 6 > $T/count
+OFFLOAD_CAP_WAIT=0 run; rc=$?
+check "at the base cap with no CI queued bursts" '(( rc == 0 )) && [[ $(wc -l < $T/dispatched) -eq 1 ]]'
+
 setup; print 9 > $T/count
 OFFLOAD_CAP_WAIT=0 run; rc=$?
-check "default cap: 9 in flight still dispatches" '(( rc == 0 )) && [[ $(wc -l < $T/dispatched) -eq 1 ]]'
+check "default burst: 9 in flight still dispatches while CI is idle" '(( rc == 0 )) && [[ $(wc -l < $T/dispatched) -eq 1 ]]'
+
+setup; print 6 > $T/count; : > $T/repofail
+OFFLOAD_CAP_WAIT=0 run; rc=$?
+check "the CI check fails closed" '(( rc == 75 )) && [[ ! -s $T/dispatched ]]'
+
+setup; print 6 > $T/count
+OFFLOAD_CAP_WAIT=0 run; print 6 > $T/count; OFFLOAD_CAP_WAIT=0 run; rc=$?
+check "the CI check is cached between dispatchers" '(( rc == 0 )) && [[ $(wc -l < $T/repocalls) -eq 1 && $(wc -l < $T/dispatched) -eq 2 ]]'
+
+setup; print 6 > $T/count
+OFFLOAD_IDLE_TTL=0 OFFLOAD_CAP_WAIT=0 run; print 6 > $T/count; OFFLOAD_IDLE_TTL=0 OFFLOAD_CAP_WAIT=0 run; rc=$?
+check "an expired cache asks again" '[[ $(wc -l < $T/repocalls) -eq 2 ]]'
+
+setup; print 3 > $T/count
+OFFLOAD_MAX=3 OFFLOAD_BURST=5 OFFLOAD_CAP_WAIT=0 run; rc=$?
+check "OFFLOAD_BURST above OFFLOAD_MAX bursts while idle" '(( rc == 0 )) && [[ $(wc -l < $T/dispatched) -eq 1 ]]'
 
 setup; print 10 > $T/count
 OFFLOAD_CAP_WAIT=0 run; rc=$?
