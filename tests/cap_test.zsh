@@ -133,11 +133,13 @@ wait 2>/dev/null
 
 # offload wait <id> on an unfinished run sleeps OFFLOAD_POLL between status checks (it once spun on gh).
 setup
-HOME=$T/home PATH=$T/bin:$PATH OFFLOAD_POLL=3 zsh $helper wait 4242 >/dev/null 2>$T/err & p=$!
-sleep 7.5
+# Calls at t=0 (existence check), then every 2 s from the first pass: ~6 in 9.5 s.
+# A tight loop gives hundreds; napping 2x or 4x OFFLOAD_POLL gives 4 or 3.
+HOME=$T/home PATH=$T/bin:$PATH OFFLOAD_POLL=2 zsh $helper wait 4242 >/dev/null 2>$T/err & p=$!
+sleep 9.5
 kill -TERM $p 2>/dev/null; wait $p 2>/dev/null
 v=$(wc -l < $T/viewcalls 2>/dev/null || echo 0)
-check "offload wait polls every OFFLOAD_POLL, not in a tight loop" '(( v >= 2 && v <= 5 )) && ! grep -q "command not found" $T/err'
+check "offload wait polls every OFFLOAD_POLL, not in a tight loop" '(( v >= 5 && v <= 7 )) && ! grep -q "command not found" $T/err'
 
 # TERM to offload wait alone during its poll sleep ends it at once.
 setup
@@ -146,6 +148,13 @@ sleep 2; kill -TERM $p; sleep 2
 kill -0 $p 2>/dev/null && { kill -KILL $p 2>/dev/null; alive=1; } || alive=0
 wait $p 2>/dev/null
 check "TERM to offload wait alone ends it within 2 s" '(( alive == 0 ))'
+
+# offload wait has the cleanup trap too: after a TERM, a caller piping its stdout gets EOF at once.
+setup
+{ sh -c 'echo $$ > "$1"; shift; exec "$@"' _ $T/opid env HOME=$T/home PATH=$T/bin:$PATH OFFLOAD_POLL=20 perl -e '$SIG{INT}=$SIG{TERM}=$SIG{HUP}="DEFAULT"; exec @ARGV' zsh $helper wait 4242 2>/dev/null | { cat >/dev/null; : > $T/eof; } } &
+sleep 2; kill -TERM $(cat $T/opid); sleep 2
+check "after TERM a caller piping offload wait's stdout gets EOF within 2 s" '[[ -e $T/eof ]]'
+wait 2>/dev/null
 
 # Races: six dispatchers at cap-1, all willing to wait, with a slow (0.3 s) count and a run that
 # only shows up in the count once it is listed (~5 s after dispatch, as on GitHub). After 12 s
