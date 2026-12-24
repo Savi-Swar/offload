@@ -15,7 +15,7 @@ T=$T
 case "\$*" in
   api*) print 0123456789abcdef0123456789abcdef01234567 ;;
   *"run list"*"--json status"*) print x >> \$T/countcalls; [[ -f \$T/countfail ]] && exit 1; [[ -f \$T/countempty ]] && exit 0; cat \$T/count ;;
-  *"run view"*) print "in_progress null" ;;
+  *"run view"*) print x >> \$T/viewcalls; print "in_progress null" ;;
   # Like GitHub, a dispatched run only shows up in the in-flight count once it is listed.
   *"workflow run"*) print x >> \$T/dispatched; print x >> \$T/pending ;;
   *"run list"*displayTitle*) if [[ -s \$T/pending ]]; then k=\$(wc -l < \$T/pending); : > \$T/pending; print \$(( \$(cat \$T/count) + k )) > \$T/count; fi; print 4242 ;;
@@ -130,6 +130,22 @@ setup; print 6 > $T/count
 sleep 2; kill -TERM $(cat $T/opid); sleep 2
 check "after TERM a caller piping offload's stdout gets EOF within 2 s" '[[ -e $T/eof ]]'
 wait 2>/dev/null
+
+# offload wait <id> on an unfinished run sleeps OFFLOAD_POLL between status checks (it once spun on gh).
+setup
+HOME=$T/home PATH=$T/bin:$PATH OFFLOAD_POLL=3 zsh $helper wait 4242 >/dev/null 2>$T/err & p=$!
+sleep 7.5
+kill -TERM $p 2>/dev/null; wait $p 2>/dev/null
+v=$(wc -l < $T/viewcalls 2>/dev/null || echo 0)
+check "offload wait polls every OFFLOAD_POLL, not in a tight loop" '(( v >= 2 && v <= 5 )) && ! grep -q "command not found" $T/err'
+
+# TERM to offload wait alone during its poll sleep ends it at once.
+setup
+HOME=$T/home PATH=$T/bin:$PATH OFFLOAD_POLL=120 perl -e '$SIG{INT}=$SIG{TERM}=$SIG{HUP}="DEFAULT"; exec @ARGV' zsh $helper wait 4242 >/dev/null 2>&1 & p=$!
+sleep 2; kill -TERM $p; sleep 2
+kill -0 $p 2>/dev/null && { kill -KILL $p 2>/dev/null; alive=1; } || alive=0
+wait $p 2>/dev/null
+check "TERM to offload wait alone ends it within 2 s" '(( alive == 0 ))'
 
 # Races: six dispatchers at cap-1, all willing to wait, with a slow (0.3 s) count and a run that
 # only shows up in the count once it is listed (~5 s after dispatch, as on GitHub). After 12 s

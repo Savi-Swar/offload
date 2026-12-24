@@ -42,6 +42,19 @@ done
 shift $((OPTIND - 1))
 OFFLOAD_REPO=${OFFLOAD_REPO:-Savi-Swar/offload}
 poll=${OFFLOAD_POLL:-120}
+# Defined before the dispatch/wait split: both paths sleep with nap and need the traps.
+# (offload wait once ran without nap: "command not found" made its poll loop spin on gh, 12-24.)
+held="" lockfd=""
+release() { [[ -n $held ]] && zsystem flock -u "$lockfd" 2>/dev/null; held=""; }
+# Sleep in the background and wait for it, so a signal to offload alone is acted on at once.
+spid=""
+nap() { sleep "$1" & spid=$!; wait $spid; spid=""; }
+cleanup() { [[ -n $spid ]] && kill $spid 2>/dev/null; release; }
+# exit (not return) on a signal, so a stopped dispatch never carries on; exit runs the EXIT trap.
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
 if [[ ${1:-} == wait ]]; then
   [[ $# == 2 && $2 == <-> ]] || { print -u2 "offload: usage: offload wait <run id>"; exit 2; }
   id=$2
@@ -68,17 +81,6 @@ cap=${OFFLOAD_MAX:-6} capwait=${OFFLOAD_CAP_WAIT:-60}
 # so there is no stale lock, no takeover and no question of whose lock is on disk.
 lockf=~/Projects/.offload/.dispatch.flock
 mkdir -p ~/Projects/.offload && : >> "$lockf" || { print -u2 "offload: cannot create $lockf"; exit 70; }
-held="" lockfd=""
-release() { [[ -n $held ]] && zsystem flock -u "$lockfd" 2>/dev/null; held=""; }
-# Sleep in the background and wait for it, so a signal to offload alone is acted on at once.
-spid=""
-nap() { sleep "$1" & spid=$!; wait $spid; spid=""; }
-cleanup() { [[ -n $spid ]] && kill $spid 2>/dev/null; release; }
-# exit (not return) on a signal, so a stopped dispatch never carries on; exit runs the EXIT trap.
-trap cleanup EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
-trap 'exit 129' HUP
 deadline=$(( $(date +%s) + capwait * 60 ))
 everheld=""
 while :; do
