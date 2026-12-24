@@ -17,6 +17,8 @@ jobs:
           ./actionlint -color
       - name: zsh syntax of the helper
         run: sudo apt-get install -y -qq zsh >/dev/null && zsh -n scripts/offload
+      - name: in-flight cap gate (stub gh, no network)
+        run: zsh tests/cap_test.zsh
 
   pass:
     uses: ./.github/workflows/run.yml

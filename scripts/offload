@@ -10,6 +10,12 @@
 #     -t MIN  command timeout in minutes (default 60, max 340)
 #     -n      don't wait: print the run URL and exit
 #
+#   In-flight cap: before dispatching, offload counts this repo's queued + running run.yml
+#   runs and waits while OFFLOAD_MAX (default 6) or more are in flight, checking every 60 s
+#   for up to OFFLOAD_CAP_WAIT minutes (default 60), then exits 75. A local lock
+#   (~/Projects/.offload/.dispatch.lock) is held from the count until the new run is listed,
+#   so two sessions dispatching in the same minute cannot both read the same count.
+#
 #   offload wait <run id>
 #     Wait for a run dispatched with -n, download its log and exit with the command's rc.
 #     Use this (or the rc in offload.json) to judge a run: its green conclusion is NOT the result.
@@ -20,6 +26,7 @@
 # The workflow run itself is green whatever the command's exit code, so failures don't email.
 set -u
 setopt extendedglob
+zmodload -F zsh/stat b:zstat
 runner=ubuntu-24.04 tmo=60 wait=1
 while getopts "aLr:t:n" o; do
   case $o in
@@ -53,6 +60,38 @@ sha=$(gh api "repos/$repo/commits/$ref" -q .sha 2>/dev/null)
 [[ $ref == $sha ]] || print -u2 "offload: $ref -> $sha"
 ref=$sha
 
+# In-flight cap (BENCH-PROTOCOL: at most 6 offload runs at once), enforced here so that
+# sessions dispatching in the same minute cannot overshoot it (Verifier 1, 2026-12-24).
+cap=${OFFLOAD_MAX:-6} capwait=${OFFLOAD_CAP_WAIT:-60}
+[[ $cap == <1-> && $capwait == <-> ]] || { print -u2 "offload: OFFLOAD_MAX must be >= 1 and OFFLOAD_CAP_WAIT a number of minutes"; exit 2; }
+lock=~/Projects/.offload/.dispatch.lock
+mkdir -p ~/Projects/.offload
+release() { [[ -n ${held:-} ]] && rmdir -- "$lock" 2>/dev/null; held=""; }
+trap release EXIT INT TERM
+held="" deadline=$(( $(date +%s) + capwait * 60 ))
+while :; do
+  if mkdir -- "$lock" 2>/dev/null; then
+    held=1
+  else
+    # A lock older than 3 minutes was left by a killed dispatch; take it over.
+    mt=$(zstat +mtime -- "$lock" 2>/dev/null) || mt=$(date +%s)
+    age=$(( $(date +%s) - mt ))
+    if (( age > 180 )); then rmdir -- "$lock" 2>/dev/null; continue; fi
+  fi
+  if [[ -n $held ]]; then
+    if n=$(gh run list -R "$OFFLOAD_REPO" -w run.yml -L 100 --json status \
+             -q '[.[] | select(.status != "completed")] | length' 2>/dev/null) && [[ $n == <-> ]]; then
+      (( n < cap )) && break
+      print -u2 "offload: $n runs in flight (cap $cap); waiting"
+    else
+      print -u2 "offload: could not count in-flight runs; waiting (never dispatch blind)"
+    fi
+    release
+  fi
+  (( $(date +%s) >= deadline )) && { print -u2 "offload: still at the cap after $capwait min; not dispatched"; exit 75; }
+  if [[ -n ${OFFLOAD_CAP_POLL:-} ]]; then sleep "$OFFLOAD_CAP_POLL"; elif [[ -z $held && -d $lock ]]; then sleep 5; else sleep 60; fi
+done
+
 gh workflow run run.yml -R "$OFFLOAD_REPO" -f repo="$repo" -f ref="$ref" -f cmd="$cmd" \
   -f runner="$runner" -f timeout_min="$tmo" -f tag="$tag" || exit 70
 
@@ -64,6 +103,7 @@ for _ in {1..12}; do
   [[ -n $id ]] && break
 done
 [[ -n $id ]] || { print -u2 "offload: dispatched but could not find run $tag"; exit 70; }
+release  # the new run is listed now, so the next dispatcher's count includes it
 url="https://github.com/$OFFLOAD_REPO/actions/runs/$id"
 print -u2 "offload: $repo@$ref on $runner -> $url"
 (( wait )) || { print "$url"; print -u2 "offload: the run goes green whatever the command returns; judge it with: offload wait $id"; exit 0; }
