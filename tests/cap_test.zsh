@@ -1,0 +1,179 @@
+#!/bin/zsh
+# Tests the in-flight cap gate in scripts/offload with a stub gh (no network).
+# Run: zsh tests/cap_test.zsh   (exit 0 = all pass)
+set -u
+here=${0:A:h}; helper=$here/../scripts/offload
+fails=0
+check() { if eval "$2"; then print "ok   $1"; else print "FAIL $1"; fails=$((fails+1)); fi }
+
+setup() {
+  T=$(mktemp -d); mkdir -p $T/bin $T/home
+  print 0 > $T/count; : > $T/dispatched
+  cat > $T/bin/gh <<STUB
+#!/bin/zsh
+T=$T
+case "\$*" in
+  api*) print 0123456789abcdef0123456789abcdef01234567 ;;
+  *"run list"*"--json status"*) print x >> \$T/countcalls; [[ -f \$T/countfail ]] && exit 1; [[ -f \$T/countempty ]] && exit 0; cat \$T/count ;;
+  *"run view"*) print "in_progress null" ;;
+  # Like GitHub, a dispatched run only shows up in the in-flight count once it is listed.
+  *"workflow run"*) print x >> \$T/dispatched; print x >> \$T/pending ;;
+  *"run list"*displayTitle*) if [[ -s \$T/pending ]]; then k=\$(wc -l < \$T/pending); : > \$T/pending; print \$(( \$(cat \$T/count) + k )) > \$T/count; fi; print 4242 ;;
+  *) exit 0 ;;
+esac
+STUB
+  chmod +x $T/bin/gh
+}
+run() { HOME=$T/home PATH=$T/bin:$PATH OFFLOAD_CAP_POLL=1 zsh $helper -n o/r main true >/dev/null 2>$T/err; }
+lockf() { print $T/home/Projects/.offload/.dispatch.flock; }
+# 0 if nobody holds the dispatch flock
+lockfree() { zsh -c 'zmodload zsh/system; zsystem flock -t 0 -f fd "$1"' _ "$(lockf)" 2>/dev/null; }
+# hold the flock in another process for $1 seconds; prints its pid
+holdlock() { mkdir -p ${$(lockf):h}; : >> $(lockf); zsh -c 'zmodload zsh/system; zsystem flock -f fd "$1" || exit 9; sleep "$2"' _ "$(lockf)" "$1" >/dev/null 2>&1 & print $!; sleep 0.5; }
+
+setup; print 2 > $T/count
+OFFLOAD_CAP_WAIT=0 run; rc=$?
+check "below the cap dispatches" '(( rc == 0 )) && [[ $(wc -l < $T/dispatched) -eq 1 ]]'
+check "lock released after dispatch" 'lockfree'
+
+setup; print 6 > $T/count
+OFFLOAD_CAP_WAIT=0 run; rc=$?
+check "at the cap exits 75" '(( rc == 75 ))'
+check "at the cap does not dispatch" '[[ ! -s $T/dispatched ]]'
+check "lock released after refusal" 'lockfree'
+
+setup; print 3 > $T/count
+OFFLOAD_MAX=3 OFFLOAD_CAP_WAIT=0 run; rc=$?
+check "OFFLOAD_MAX is honoured" '(( rc == 75 )) && [[ ! -s $T/dispatched ]]'
+
+setup; touch $T/countfail
+OFFLOAD_CAP_WAIT=0 run; rc=$?
+check "unreadable count never dispatches" '(( rc == 75 )) && [[ ! -s $T/dispatched ]]'
+
+setup; holder=$(holdlock 30)
+OFFLOAD_CAP_WAIT=0 run; rc=$?
+check "a lock held by a live process blocks" '(( rc == 75 )) && [[ ! -s $T/dispatched ]]'
+check "a live holder keeps its lock" '! lockfree'
+kill -KILL $holder 2>/dev/null; wait $holder 2>/dev/null
+OFFLOAD_CAP_WAIT=0 run; rc=$?
+check "a killed holder leaves nothing stale: next dispatch proceeds" '(( rc == 0 )) && [[ $(wc -l < $T/dispatched) -eq 1 ]]'
+
+setup; holder=$(holdlock 3)
+OFFLOAD_CAP_WAIT=1 run; rc=$?
+check "waits for a live holder, then dispatches" '(( rc == 0 )) && [[ $(wc -l < $T/dispatched) -eq 1 ]]'
+wait $holder 2>/dev/null
+
+setup; touch $T/countempty
+OFFLOAD_CAP_WAIT=0 run; rc=$?
+check "a count that prints nothing never dispatches" '(( rc == 75 )) && [[ ! -s $T/dispatched ]]'
+
+# While waiting at the cap, the lock is free for others (it is held only around a count).
+setup; print 6 > $T/count
+HOME=$T/home PATH=$T/bin:$PATH OFFLOAD_CAP_WAIT=1 OFFLOAD_CAP_POLL=3 zsh $helper -n o/r main true >/dev/null 2>&1 & p=$!
+sleep 1.5
+lockfree; free=$?
+kill -TERM $p 2>/dev/null; wait $p 2>/dev/null
+check "the lock is not held while waiting at the cap" '(( free == 0 ))'
+
+# Without -n, the lock is released once the run is listed, before the long wait for its result.
+setup; print 2 > $T/count
+HOME=$T/home PATH=$T/bin:$PATH OFFLOAD_CAP_WAIT=0 OFFLOAD_POLL=30 zsh $helper o/r main true >/dev/null 2>&1 & p=$!
+sleep 8
+lockfree; free=$?
+kill -TERM $p 2>/dev/null; wait $p 2>/dev/null
+check "without -n the lock is released while waiting for the result" '(( free == 0 )) && [[ $(wc -l < $T/dispatched) -eq 1 ]]'
+
+# Default pacing (no OFFLOAD_CAP_POLL): a failed count is retried once a minute, not every 2 s.
+setup; touch $T/countfail
+HOME=$T/home PATH=$T/bin:$PATH OFFLOAD_CAP_WAIT=1 zsh $helper -n o/r main true >/dev/null 2>&1 & p=$!
+sleep 8
+kill -TERM $p 2>/dev/null; wait $p 2>/dev/null
+check "a failed count is not retried every 2 s (default pacing)" '[[ $(wc -l < $T/countcalls) -le 1 && ! -s $T/dispatched ]]'
+
+# Default pacing: a busy lock is retried every 2 s, so the waiter goes soon after the holder.
+setup; holder=$(holdlock 3)
+HOME=$T/home PATH=$T/bin:$PATH OFFLOAD_CAP_WAIT=1 zsh $helper -n o/r main true >/dev/null 2>&1 & p=$!
+sleep 12
+dispatched=$(wc -l < $T/dispatched); kill -TERM $p 2>/dev/null; wait $p 2>/dev/null
+check "default pacing retries a busy lock within seconds" '(( dispatched == 1 ))'
+
+# A TERM to offload alone during a default 60 s wait at the cap is acted on at once.
+setup; print 6 > $T/count
+HOME=$T/home PATH=$T/bin:$PATH OFFLOAD_CAP_WAIT=1 perl -e '$SIG{INT}=$SIG{TERM}=$SIG{HUP}="DEFAULT"; exec @ARGV' zsh $helper -n o/r main true >/dev/null 2>&1 & p=$!
+sleep 2; kill -TERM $p; sleep 2
+kill -0 $p 2>/dev/null && { kill -KILL $p 2>/dev/null; alive=1; } || alive=0
+wait $p 2>/dev/null
+check "TERM to offload alone during a 60 s wait ends it within 2 s" '(( alive == 0 )) && [[ ! -s $T/dispatched ]]'
+
+# An unusable lock path exits 70 at once, without dispatching.
+setup; mkdir -p $T/home/Projects; : > $T/home/Projects/.offload
+t0=$SECONDS; OFFLOAD_CAP_WAIT=1 run; rc=$?; dt=$(( SECONDS - t0 ))
+check "an unusable lock path exits 70 at once" '(( rc == 70 && dt <= 3 )) && [[ ! -s $T/dispatched ]]'
+
+# A dispatcher that never got the lock says so when it gives up.
+setup; holder=$(holdlock 30)
+OFFLOAD_CAP_WAIT=0 run; rc=$?
+kill -KILL $holder 2>/dev/null
+check "never getting the lock gives its own message" '(( rc == 75 )) && grep -q "dispatch lock stayed held by another offload" $T/err'
+
+# Without -n, a TERM to offload alone during the result wait (OFFLOAD_POLL 120 s) is acted on at once.
+setup; print 2 > $T/count
+HOME=$T/home PATH=$T/bin:$PATH OFFLOAD_CAP_WAIT=0 OFFLOAD_POLL=120 perl -e '$SIG{INT}=$SIG{TERM}=$SIG{HUP}="DEFAULT"; exec @ARGV' zsh $helper o/r main true >/dev/null 2>&1 & p=$!
+sleep 8; kill -TERM $p; sleep 2
+kill -0 $p 2>/dev/null && { kill -KILL $p 2>/dev/null; alive=1; } || alive=0
+wait $p 2>/dev/null
+check "TERM to offload alone during the result wait ends it within 2 s" '(( alive == 0 )) && [[ $(wc -l < $T/dispatched) -eq 1 ]]'
+
+# The sleeper is killed with offload, so a caller reading its stdout through a pipe gets EOF at once.
+setup; print 6 > $T/count
+{ sh -c 'echo $$ > "$1"; shift; exec "$@"' _ $T/opid env HOME=$T/home PATH=$T/bin:$PATH OFFLOAD_CAP_WAIT=1 perl -e '$SIG{INT}=$SIG{TERM}=$SIG{HUP}="DEFAULT"; exec @ARGV' zsh $helper -n o/r main true 2>/dev/null | { cat >/dev/null; : > $T/eof; } } &
+sleep 2; kill -TERM $(cat $T/opid); sleep 2
+check "after TERM a caller piping offload's stdout gets EOF within 2 s" '[[ -e $T/eof ]]'
+wait 2>/dev/null
+
+# Races: six dispatchers at cap-1, all willing to wait, with a slow (0.3 s) count and a run that
+# only shows up in the count once it is listed (~5 s after dispatch, as on GitHub). After 12 s
+# exactly one may have dispatched; the rest are stopped with TERM.
+overs=0
+for trial in {1..3}; do
+  setup; print 5 > $T/count
+  sed -i.bak 's|cat \$T/count|sleep 0.3; cat $T/count|' $T/bin/gh
+  pids=()
+  for k in {1..6}; do
+    HOME=$T/home PATH=$T/bin:$PATH OFFLOAD_CAP_WAIT=1 OFFLOAD_CAP_POLL=1 perl -e '$SIG{INT}=$SIG{TERM}=$SIG{HUP}="DEFAULT"; exec @ARGV' zsh $helper -n o/r main true >/dev/null 2>&1 & pids+=$!
+  done
+  sleep 12
+  for q in $pids; do kill -TERM $q 2>/dev/null; done
+  for q in $pids; do wait $q 2>/dev/null; done
+  (( $(wc -l < $T/dispatched) == 1 )) || overs=$((overs+1))
+done
+check "six waiting dispatchers at cap-1: exactly one dispatch in 3 of 3 trials" '(( overs == 0 ))'
+
+setup; print 6 > $T/count
+( sleep 2; print 1 > $T/count ) &
+OFFLOAD_CAP_WAIT=1 run; rc=$?
+check "waits, then dispatches once a slot frees" '(( rc == 0 )) && [[ $(wc -l < $T/dispatched) -eq 1 ]]'
+
+# A TERM or INT while holding the lock (slow count) must end the run: no dispatch, no lock left.
+for sig in TERM INT HUP; do
+  setup; print 2 > $T/count
+  sed -i.bak 's|cat \$T/count|sleep 3; cat $T/count|' $T/bin/gh 2>/dev/null || sed -i '' 's|cat \$T/count|sleep 3; cat $T/count|' $T/bin/gh
+  # Start offload itself (not a subshell) with INT/TERM at default: async jobs inherit an ignored INT.
+  HOME=$T/home PATH=$T/bin:$PATH OFFLOAD_CAP_WAIT=0 perl -e '$SIG{INT}=$SIG{TERM}=$SIG{HUP}="DEFAULT"; exec @ARGV' zsh $helper -n o/r main true >/dev/null 2>$T/err & p=$!
+  sleep 1; kill -$sig $p; sleep 4
+  kill -0 $p 2>/dev/null && { kill -KILL $p 2>/dev/null; alive=1; } || alive=0
+  wait $p 2>/dev/null
+  check "$sig during the count ends offload" '(( alive == 0 ))'
+  check "$sig during the count does not dispatch" '[[ ! -s $T/dispatched ]]'
+  check "$sig during the count leaves no lock" 'lockfree'
+done
+# A TERM while waiting at the cap ends it too.
+setup; print 6 > $T/count
+HOME=$T/home PATH=$T/bin:$PATH OFFLOAD_CAP_WAIT=1 OFFLOAD_CAP_POLL=1 perl -e '$SIG{INT}=$SIG{TERM}=$SIG{HUP}="DEFAULT"; exec @ARGV' zsh $helper -n o/r main true >/dev/null 2>$T/err & p=$!
+sleep 2; kill -TERM $p; sleep 3
+kill -0 $p 2>/dev/null && { kill -KILL $p 2>/dev/null; alive=1; } || alive=0
+wait $p 2>/dev/null
+check "TERM while waiting at the cap ends offload" '(( alive == 0 )) && [[ ! -s $T/dispatched ]] && lockfree'
+
+(( fails == 0 )) && print "all cap tests passed" || print "$fails cap test(s) failed"
+exit $(( fails > 0 ))
