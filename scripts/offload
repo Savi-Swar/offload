@@ -70,15 +70,21 @@ lockf=~/Projects/.offload/.dispatch.flock
 mkdir -p ~/Projects/.offload && : >> "$lockf" || { print -u2 "offload: cannot create $lockf"; exit 70; }
 held="" lockfd=""
 release() { [[ -n $held ]] && zsystem flock -u "$lockfd" 2>/dev/null; held=""; }
+# Sleep in the background and wait for it, so a signal to offload alone is acted on at once.
+spid=""
+nap() { sleep "$1" & spid=$!; wait $spid; spid=""; }
+cleanup() { [[ -n $spid ]] && kill $spid 2>/dev/null; release; }
 # exit (not return) on a signal, so a stopped dispatch never carries on; exit runs the EXIT trap.
-trap release EXIT
+trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 trap 'exit 129' HUP
 deadline=$(( $(date +%s) + capwait * 60 ))
+everheld=""
 while :; do
+  got=""
   if zsystem flock -t 0 -f lockfd "$lockf" 2>/dev/null; then
-    held=1
+    held=1 got=1 everheld=1
     if n=$(gh run list -R "$OFFLOAD_REPO" -w run.yml -L 100 --json status \
              -q '[.[] | select(.status != "completed")] | length' 2>/dev/null) && [[ $n == [0-9]## ]]; then
       (( n < cap )) && break
@@ -88,9 +94,14 @@ while :; do
     fi
     release
   fi
-  (( $(date +%s) >= deadline )) && { print -u2 "offload: still at the cap after $capwait min; not dispatched"; exit 75; }
-  if [[ -n ${OFFLOAD_CAP_POLL:-} ]]; then sleep "$OFFLOAD_CAP_POLL"; elif [[ -z $held && -z ${n:-} ]]; then sleep 2; else sleep 60; fi
-  n=""
+  if (( $(date +%s) >= deadline )); then
+    if [[ -n $everheld ]]; then print -u2 "offload: still at the cap (or no count) after $capwait min; not dispatched"
+    else print -u2 "offload: the dispatch lock stayed held by another offload for $capwait min; not dispatched"; fi
+    exit 75
+  fi
+  # Retry soon only when another dispatcher holds the lock; a count (even a failed one, as when
+  # the API quota is spent) is repeated at most once a minute.
+  if [[ -n ${OFFLOAD_CAP_POLL:-} ]]; then nap "$OFFLOAD_CAP_POLL"; elif [[ -z $got ]]; then nap 2; else nap 60; fi
 done
 
 gh workflow run run.yml -R "$OFFLOAD_REPO" -f repo="$repo" -f ref="$ref" -f cmd="$cmd" \
@@ -119,7 +130,7 @@ while :; do
     print -u2 "offload: 3 status checks in a row failed; giving up on $url (rerun: offload wait $id)"
     exit 70
   fi
-  sleep "$poll"
+  nap "$poll"
 done
 
 # Download into a fresh directory and swap it in only when complete, so a repeat or an

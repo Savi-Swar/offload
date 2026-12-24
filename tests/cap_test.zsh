@@ -14,7 +14,7 @@ setup() {
 T=$T
 case "\$*" in
   api*) print 0123456789abcdef0123456789abcdef01234567 ;;
-  *"run list"*"--json status"*) [[ -f \$T/countfail ]] && exit 1; [[ -f \$T/countempty ]] && exit 0; cat \$T/count ;;
+  *"run list"*"--json status"*) print x >> \$T/countcalls; [[ -f \$T/countfail ]] && exit 1; [[ -f \$T/countempty ]] && exit 0; cat \$T/count ;;
   *"run view"*) print "in_progress null" ;;
   # Like GitHub, a dispatched run only shows up in the in-flight count once it is listed.
   *"workflow run"*) print x >> \$T/dispatched; print x >> \$T/pending ;;
@@ -82,6 +82,28 @@ sleep 8
 lockfree; free=$?
 kill -TERM $p 2>/dev/null; wait $p 2>/dev/null
 check "without -n the lock is released while waiting for the result" '(( free == 0 )) && [[ $(wc -l < $T/dispatched) -eq 1 ]]'
+
+# Default pacing (no OFFLOAD_CAP_POLL): a failed count is retried once a minute, not every 2 s.
+setup; touch $T/countfail
+HOME=$T/home PATH=$T/bin:$PATH OFFLOAD_CAP_WAIT=1 zsh $helper -n o/r main true >/dev/null 2>&1 & p=$!
+sleep 8
+kill -TERM $p 2>/dev/null; wait $p 2>/dev/null
+check "a failed count is not retried every 2 s (default pacing)" '[[ $(wc -l < $T/countcalls) -le 1 && ! -s $T/dispatched ]]'
+
+# Default pacing: a busy lock is retried every 2 s, so the waiter goes soon after the holder.
+setup; holder=$(holdlock 3)
+HOME=$T/home PATH=$T/bin:$PATH OFFLOAD_CAP_WAIT=1 zsh $helper -n o/r main true >/dev/null 2>&1 & p=$!
+sleep 12
+dispatched=$(wc -l < $T/dispatched); kill -TERM $p 2>/dev/null; wait $p 2>/dev/null
+check "default pacing retries a busy lock within seconds" '(( dispatched == 1 ))'
+
+# A TERM to offload alone during a default 60 s wait at the cap is acted on at once.
+setup; print 6 > $T/count
+HOME=$T/home PATH=$T/bin:$PATH OFFLOAD_CAP_WAIT=1 perl -e '$SIG{INT}=$SIG{TERM}=$SIG{HUP}="DEFAULT"; exec @ARGV' zsh $helper -n o/r main true >/dev/null 2>&1 & p=$!
+sleep 2; kill -TERM $p; sleep 2
+kill -0 $p 2>/dev/null && { kill -KILL $p 2>/dev/null; alive=1; } || alive=0
+wait $p 2>/dev/null
+check "TERM to offload alone during a 60 s wait ends it within 2 s" '(( alive == 0 )) && [[ ! -s $T/dispatched ]]'
 
 # Races: six dispatchers at cap-1, all willing to wait, with a slow (0.3 s) count and a run that
 # only shows up in the count once it is listed (~5 s after dispatch, as on GitHub). After 12 s
