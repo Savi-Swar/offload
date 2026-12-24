@@ -15,26 +15,31 @@ T=$T
 case "\$*" in
   api*) print 0123456789abcdef0123456789abcdef01234567 ;;
   *"run list"*"--json status"*) [[ -f \$T/countfail ]] && exit 1; cat \$T/count ;;
-  *"workflow run"*) print x >> \$T/dispatched; print \$(( \$(cat \$T/count) + 1 )) > \$T/count ;;
-  *"run list"*displayTitle*) print 4242 ;;
+  # Like GitHub, a dispatched run only shows up in the in-flight count once it is listed.
+  *"workflow run"*) print x >> \$T/dispatched; print x >> \$T/pending ;;
+  *"run list"*displayTitle*) if [[ -s \$T/pending ]]; then k=\$(wc -l < \$T/pending); : > \$T/pending; print \$(( \$(cat \$T/count) + k )) > \$T/count; fi; print 4242 ;;
   *) exit 0 ;;
 esac
 STUB
   chmod +x $T/bin/gh
 }
 run() { HOME=$T/home PATH=$T/bin:$PATH OFFLOAD_CAP_POLL=1 zsh $helper -n o/r main true >/dev/null 2>$T/err; }
-lockdir() { print $T/home/Projects/.offload/.dispatch.lock; }
+lockf() { print $T/home/Projects/.offload/.dispatch.flock; }
+# 0 if nobody holds the dispatch flock
+lockfree() { zsh -c 'zmodload zsh/system; zsystem flock -t 0 -f fd "$1"' _ "$(lockf)" 2>/dev/null; }
+# hold the flock in another process for $1 seconds; prints its pid
+holdlock() { mkdir -p ${$(lockf):h}; : >> $(lockf); zsh -c 'zmodload zsh/system; zsystem flock -f fd "$1" || exit 9; sleep "$2"' _ "$(lockf)" "$1" >/dev/null 2>&1 & print $!; sleep 0.5; }
 
 setup; print 2 > $T/count
 OFFLOAD_CAP_WAIT=0 run; rc=$?
 check "below the cap dispatches" '(( rc == 0 )) && [[ $(wc -l < $T/dispatched) -eq 1 ]]'
-check "lock released after dispatch" '[[ ! -d $(lockdir) ]]'
+check "lock released after dispatch" 'lockfree'
 
 setup; print 6 > $T/count
 OFFLOAD_CAP_WAIT=0 run; rc=$?
 check "at the cap exits 75" '(( rc == 75 ))'
 check "at the cap does not dispatch" '[[ ! -s $T/dispatched ]]'
-check "lock released after refusal" '[[ ! -d $(lockdir) ]]'
+check "lock released after refusal" 'lockfree'
 
 setup; print 3 > $T/count
 OFFLOAD_MAX=3 OFFLOAD_CAP_WAIT=0 run; rc=$?
@@ -44,20 +49,36 @@ setup; touch $T/countfail
 OFFLOAD_CAP_WAIT=0 run; rc=$?
 check "unreadable count never dispatches" '(( rc == 75 )) && [[ ! -s $T/dispatched ]]'
 
-setup; mkdir -p $(lockdir)
+setup; holder=$(holdlock 30)
 OFFLOAD_CAP_WAIT=0 run; rc=$?
-check "a fresh foreign lock blocks" '(( rc == 75 )) && [[ ! -s $T/dispatched ]]'
-check "a foreign lock is not removed" '[[ -d $(lockdir) ]]'
-
-setup; mkdir -p $(lockdir); touch -t 202001010000 $(lockdir)
+check "a lock held by a live process blocks" '(( rc == 75 )) && [[ ! -s $T/dispatched ]]'
+check "a live holder keeps its lock" '! lockfree'
+kill -KILL $holder 2>/dev/null; wait $holder 2>/dev/null
 OFFLOAD_CAP_WAIT=0 run; rc=$?
-check "a stale lock is taken over" '(( rc == 0 )) && [[ $(wc -l < $T/dispatched) -eq 1 ]]'
+check "a killed holder leaves nothing stale: next dispatch proceeds" '(( rc == 0 )) && [[ $(wc -l < $T/dispatched) -eq 1 ]]'
 
-setup; print 5 > $T/count
-OFFLOAD_CAP_WAIT=0 run & p1=$!
-OFFLOAD_CAP_WAIT=0 run & p2=$!
-wait $p1; wait $p2
-check "two racing dispatchers at cap-1: exactly one dispatches" '[[ $(wc -l < $T/dispatched) -eq 1 ]]'
+setup; holder=$(holdlock 3)
+OFFLOAD_CAP_WAIT=1 run; rc=$?
+check "waits for a live holder, then dispatches" '(( rc == 0 )) && [[ $(wc -l < $T/dispatched) -eq 1 ]]'
+wait $holder 2>/dev/null
+
+# Races: six dispatchers at cap-1, all willing to wait, with a slow (0.3 s) count and a run that
+# only shows up in the count once it is listed (~5 s after dispatch, as on GitHub). After 12 s
+# exactly one may have dispatched; the rest are stopped with TERM.
+overs=0
+for trial in {1..3}; do
+  setup; print 5 > $T/count
+  sed -i.bak 's|cat \$T/count|sleep 0.3; cat $T/count|' $T/bin/gh
+  pids=()
+  for k in {1..6}; do
+    HOME=$T/home PATH=$T/bin:$PATH OFFLOAD_CAP_WAIT=1 OFFLOAD_CAP_POLL=1 perl -e '$SIG{INT}=$SIG{TERM}="DEFAULT"; exec @ARGV' zsh $helper -n o/r main true >/dev/null 2>&1 & pids+=$!
+  done
+  sleep 12
+  for q in $pids; do kill -TERM $q 2>/dev/null; done
+  for q in $pids; do wait $q 2>/dev/null; done
+  (( $(wc -l < $T/dispatched) == 1 )) || overs=$((overs+1))
+done
+check "six waiting dispatchers at cap-1: exactly one dispatch in 3 of 3 trials" '(( overs == 0 ))'
 
 setup; print 6 > $T/count
 ( sleep 2; print 1 > $T/count ) &
@@ -75,7 +96,7 @@ for sig in TERM INT; do
   wait $p 2>/dev/null
   check "$sig during the count ends offload" '(( alive == 0 ))'
   check "$sig during the count does not dispatch" '[[ ! -s $T/dispatched ]]'
-  check "$sig during the count leaves no lock" '[[ ! -d $(lockdir) ]]'
+  check "$sig during the count leaves no lock" 'lockfree'
 done
 # A TERM while waiting at the cap ends it too.
 setup; print 6 > $T/count
@@ -83,7 +104,7 @@ HOME=$T/home PATH=$T/bin:$PATH OFFLOAD_CAP_WAIT=1 OFFLOAD_CAP_POLL=1 perl -e '$S
 sleep 2; kill -TERM $p; sleep 3
 kill -0 $p 2>/dev/null && { kill -KILL $p 2>/dev/null; alive=1; } || alive=0
 wait $p 2>/dev/null
-check "TERM while waiting at the cap ends offload" '(( alive == 0 )) && [[ ! -s $T/dispatched ]] && [[ ! -d $(lockdir) ]]'
+check "TERM while waiting at the cap ends offload" '(( alive == 0 )) && [[ ! -s $T/dispatched ]] && lockfree'
 
 (( fails == 0 )) && print "all cap tests passed" || print "$fails cap test(s) failed"
 exit $(( fails > 0 ))
