@@ -36,7 +36,11 @@ OFFLOAD_CAP_WAIT=0 run; rc=$?
 check "below the cap dispatches" '(( rc == 0 )) && [[ $(wc -l < $T/dispatched) -eq 1 ]]'
 check "lock released after dispatch" 'lockfree'
 
-setup; print 6 > $T/count
+setup; print 9 > $T/count
+OFFLOAD_CAP_WAIT=0 run; rc=$?
+check "default cap: 9 in flight still dispatches" '(( rc == 0 )) && [[ $(wc -l < $T/dispatched) -eq 1 ]]'
+
+setup; print 10 > $T/count
 OFFLOAD_CAP_WAIT=0 run; rc=$?
 check "at the cap exits 75" '(( rc == 75 ))'
 check "at the cap does not dispatch" '[[ ! -s $T/dispatched ]]'
@@ -68,7 +72,7 @@ OFFLOAD_CAP_WAIT=0 run; rc=$?
 check "a count that prints nothing never dispatches" '(( rc == 75 )) && [[ ! -s $T/dispatched ]]'
 
 # While waiting at the cap, the lock is free for others (it is held only around a count).
-setup; print 6 > $T/count
+setup; print 10 > $T/count
 HOME=$T/home PATH=$T/bin:$PATH OFFLOAD_CAP_WAIT=1 OFFLOAD_CAP_POLL=3 zsh $helper -n o/r main true >/dev/null 2>&1 & p=$!
 sleep 1.5
 lockfree; free=$?
@@ -98,7 +102,7 @@ dispatched=$(wc -l < $T/dispatched); kill -TERM $p 2>/dev/null; wait $p 2>/dev/n
 check "default pacing retries a busy lock within seconds" '(( dispatched == 1 ))'
 
 # A TERM to offload alone during a default 60 s wait at the cap is acted on at once.
-setup; print 6 > $T/count
+setup; print 10 > $T/count
 HOME=$T/home PATH=$T/bin:$PATH OFFLOAD_CAP_WAIT=1 perl -e '$SIG{INT}=$SIG{TERM}=$SIG{HUP}="DEFAULT"; exec @ARGV' zsh $helper -n o/r main true >/dev/null 2>&1 & p=$!
 sleep 2; kill -TERM $p; sleep 2
 kill -0 $p 2>/dev/null && { kill -KILL $p 2>/dev/null; alive=1; } || alive=0
@@ -125,7 +129,7 @@ wait $p 2>/dev/null
 check "TERM to offload alone during the result wait ends it within 2 s" '(( alive == 0 )) && [[ $(wc -l < $T/dispatched) -eq 1 ]]'
 
 # The sleeper is killed with offload, so a caller reading its stdout through a pipe gets EOF at once.
-setup; print 6 > $T/count
+setup; print 10 > $T/count
 { sh -c 'echo $$ > "$1"; shift; exec "$@"' _ $T/opid env HOME=$T/home PATH=$T/bin:$PATH OFFLOAD_CAP_WAIT=1 perl -e '$SIG{INT}=$SIG{TERM}=$SIG{HUP}="DEFAULT"; exec @ARGV' zsh $helper -n o/r main true 2>/dev/null | { cat >/dev/null; : > $T/eof; } } &
 sleep 2; kill -TERM $(cat $T/opid); sleep 2
 check "after TERM a caller piping offload's stdout gets EOF within 2 s" '[[ -e $T/eof ]]'
@@ -161,7 +165,7 @@ wait 2>/dev/null
 # exactly one may have dispatched; the rest are stopped with TERM.
 overs=0
 for trial in {1..3}; do
-  setup; print 5 > $T/count
+  setup; print 9 > $T/count
   sed -i.bak 's|cat \$T/count|sleep 0.3; cat $T/count|' $T/bin/gh
   pids=()
   for k in {1..6}; do
@@ -174,7 +178,7 @@ for trial in {1..3}; do
 done
 check "six waiting dispatchers at cap-1: exactly one dispatch in 3 of 3 trials" '(( overs == 0 ))'
 
-setup; print 6 > $T/count
+setup; print 10 > $T/count
 ( sleep 2; print 1 > $T/count ) &
 OFFLOAD_CAP_WAIT=1 run; rc=$?
 check "waits, then dispatches once a slot frees" '(( rc == 0 )) && [[ $(wc -l < $T/dispatched) -eq 1 ]]'
@@ -193,7 +197,7 @@ for sig in TERM INT HUP; do
   check "$sig during the count leaves no lock" 'lockfree'
 done
 # A TERM while waiting at the cap ends it too.
-setup; print 6 > $T/count
+setup; print 10 > $T/count
 HOME=$T/home PATH=$T/bin:$PATH OFFLOAD_CAP_WAIT=1 OFFLOAD_CAP_POLL=1 perl -e '$SIG{INT}=$SIG{TERM}=$SIG{HUP}="DEFAULT"; exec @ARGV' zsh $helper -n o/r main true >/dev/null 2>$T/err & p=$!
 sleep 2; kill -TERM $p; sleep 3
 kill -0 $p 2>/dev/null && { kill -KILL $p 2>/dev/null; alive=1; } || alive=0

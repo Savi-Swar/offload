@@ -41,7 +41,7 @@ MIT licensed.
 
 ## In-flight cap
 
-Every dispatch first counts this repo's queued and running `run.yml` runs. It waits while `OFFLOAD_MAX` (default 6) or more are in flight, checking every 60 s for up to `OFFLOAD_CAP_WAIT` minutes (default 60), then exits 75 without dispatching. So a call that used to return in seconds can now wait up to an hour; scripts and hooks that call offload should allow for that, or set `OFFLOAD_CAP_WAIT`. A count that can't be read never dispatches.
+Every dispatch first counts this repo's queued and running `run.yml` runs. It waits while `OFFLOAD_MAX` (default 10; it was 6 until 2026-12-24, when sessions queued behind the cap all evening) or more are in flight, checking every 60 s for up to `OFFLOAD_CAP_WAIT` minutes (default 60), then exits 75 without dispatching. So a call that used to return in seconds can now wait up to an hour; scripts and hooks that call offload should allow for that, or set `OFFLOAD_CAP_WAIT`. A count that can't be read never dispatches.
 
 A kernel lock (`flock` on `~/Projects/.offload/.dispatch.flock`) is held from the count until the new run is listed, so dispatchers on this Mac can't both read the same count. The kernel drops the lock when its holder exits or is killed, so nothing stale is ever left behind.
 

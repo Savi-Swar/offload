@@ -11,7 +11,7 @@
 #     -n      don't wait: print the run URL and exit
 #
 #   In-flight cap: before dispatching, offload counts this repo's queued + running run.yml
-#   runs and waits while OFFLOAD_MAX (default 6) or more are in flight, checking every 60 s
+#   runs and waits while OFFLOAD_MAX (default 10) or more are in flight, checking every 60 s
 #   for up to OFFLOAD_CAP_WAIT minutes (default 60), then exits 75. A kernel lock (flock on
 #   ~/Projects/.offload/.dispatch.flock) is held from the count until the new run is listed,
 #   so two sessions dispatching in the same minute cannot both read the same count.
@@ -73,9 +73,9 @@ sha=$(gh api "repos/$repo/commits/$ref" -q .sha 2>/dev/null)
 [[ $ref == $sha ]] || print -u2 "offload: $ref -> $sha"
 ref=$sha
 
-# In-flight cap (BENCH-PROTOCOL: at most 6 offload runs at once), enforced here so that
+# In-flight cap (BENCH-PROTOCOL: at most 10 offload runs at once; 6 until 2026-12-24), enforced here so that
 # sessions dispatching in the same minute cannot overshoot it (Verifier 1, 2026-12-24).
-cap=${OFFLOAD_MAX:-6} capwait=${OFFLOAD_CAP_WAIT:-60}
+cap=${OFFLOAD_MAX:-10} capwait=${OFFLOAD_CAP_WAIT:-60}
 [[ $cap == <1-> && $capwait == <-> ]] || { print -u2 "offload: OFFLOAD_MAX must be >= 1 and OFFLOAD_CAP_WAIT a number of minutes"; exit 2; }
 # A kernel flock, not a lock file: the kernel drops it when the holder exits or is killed,
 # so there is no stale lock, no takeover and no question of whose lock is on disk.
