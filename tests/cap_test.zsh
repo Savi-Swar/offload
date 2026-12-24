@@ -64,5 +64,26 @@ setup; print 6 > $T/count
 OFFLOAD_CAP_WAIT=1 run; rc=$?
 check "waits, then dispatches once a slot frees" '(( rc == 0 )) && [[ $(wc -l < $T/dispatched) -eq 1 ]]'
 
+# A TERM or INT while holding the lock (slow count) must end the run: no dispatch, no lock left.
+for sig in TERM INT; do
+  setup; print 2 > $T/count
+  sed -i.bak 's|cat \$T/count|sleep 3; cat $T/count|' $T/bin/gh 2>/dev/null || sed -i '' 's|cat \$T/count|sleep 3; cat $T/count|' $T/bin/gh
+  # Start offload itself (not a subshell) with INT/TERM at default: async jobs inherit an ignored INT.
+  HOME=$T/home PATH=$T/bin:$PATH OFFLOAD_CAP_WAIT=0 perl -e '$SIG{INT}=$SIG{TERM}="DEFAULT"; exec @ARGV' zsh $helper -n o/r main true >/dev/null 2>$T/err & p=$!
+  sleep 1; kill -$sig $p; sleep 4
+  kill -0 $p 2>/dev/null && { kill -KILL $p 2>/dev/null; alive=1; } || alive=0
+  wait $p 2>/dev/null
+  check "$sig during the count ends offload" '(( alive == 0 ))'
+  check "$sig during the count does not dispatch" '[[ ! -s $T/dispatched ]]'
+  check "$sig during the count leaves no lock" '[[ ! -d $(lockdir) ]]'
+done
+# A TERM while waiting at the cap ends it too.
+setup; print 6 > $T/count
+HOME=$T/home PATH=$T/bin:$PATH OFFLOAD_CAP_WAIT=1 OFFLOAD_CAP_POLL=1 perl -e '$SIG{INT}=$SIG{TERM}="DEFAULT"; exec @ARGV' zsh $helper -n o/r main true >/dev/null 2>$T/err & p=$!
+sleep 2; kill -TERM $p; sleep 3
+kill -0 $p 2>/dev/null && { kill -KILL $p 2>/dev/null; alive=1; } || alive=0
+wait $p 2>/dev/null
+check "TERM while waiting at the cap ends offload" '(( alive == 0 )) && [[ ! -s $T/dispatched ]] && [[ ! -d $(lockdir) ]]'
+
 (( fails == 0 )) && print "all cap tests passed" || print "$fails cap test(s) failed"
 exit $(( fails > 0 ))

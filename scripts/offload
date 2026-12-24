@@ -67,7 +67,11 @@ cap=${OFFLOAD_MAX:-6} capwait=${OFFLOAD_CAP_WAIT:-60}
 lock=~/Projects/.offload/.dispatch.lock
 mkdir -p ~/Projects/.offload
 release() { [[ -n ${held:-} ]] && rmdir -- "$lock" 2>/dev/null; held=""; }
-trap release EXIT INT TERM
+# exit (not return) on a signal, so a stopped dispatch never carries on; exit runs the EXIT trap.
+trap release EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
 held="" deadline=$(( $(date +%s) + capwait * 60 ))
 while :; do
   if mkdir -- "$lock" 2>/dev/null; then
