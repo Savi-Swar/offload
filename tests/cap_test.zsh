@@ -105,6 +105,32 @@ kill -0 $p 2>/dev/null && { kill -KILL $p 2>/dev/null; alive=1; } || alive=0
 wait $p 2>/dev/null
 check "TERM to offload alone during a 60 s wait ends it within 2 s" '(( alive == 0 )) && [[ ! -s $T/dispatched ]]'
 
+# An unusable lock path exits 70 at once, without dispatching.
+setup; mkdir -p $T/home/Projects; : > $T/home/Projects/.offload
+t0=$SECONDS; OFFLOAD_CAP_WAIT=1 run; rc=$?; dt=$(( SECONDS - t0 ))
+check "an unusable lock path exits 70 at once" '(( rc == 70 && dt <= 3 )) && [[ ! -s $T/dispatched ]]'
+
+# A dispatcher that never got the lock says so when it gives up.
+setup; holder=$(holdlock 30)
+OFFLOAD_CAP_WAIT=0 run; rc=$?
+kill -KILL $holder 2>/dev/null
+check "never getting the lock gives its own message" '(( rc == 75 )) && grep -q "dispatch lock stayed held by another offload" $T/err'
+
+# Without -n, a TERM to offload alone during the result wait (OFFLOAD_POLL 120 s) is acted on at once.
+setup; print 2 > $T/count
+HOME=$T/home PATH=$T/bin:$PATH OFFLOAD_CAP_WAIT=0 OFFLOAD_POLL=120 perl -e '$SIG{INT}=$SIG{TERM}=$SIG{HUP}="DEFAULT"; exec @ARGV' zsh $helper o/r main true >/dev/null 2>&1 & p=$!
+sleep 8; kill -TERM $p; sleep 2
+kill -0 $p 2>/dev/null && { kill -KILL $p 2>/dev/null; alive=1; } || alive=0
+wait $p 2>/dev/null
+check "TERM to offload alone during the result wait ends it within 2 s" '(( alive == 0 )) && [[ $(wc -l < $T/dispatched) -eq 1 ]]'
+
+# The sleeper is killed with offload, so a caller reading its stdout through a pipe gets EOF at once.
+setup; print 6 > $T/count
+{ sh -c 'echo $$ > "$1"; shift; exec "$@"' _ $T/opid env HOME=$T/home PATH=$T/bin:$PATH OFFLOAD_CAP_WAIT=1 perl -e '$SIG{INT}=$SIG{TERM}=$SIG{HUP}="DEFAULT"; exec @ARGV' zsh $helper -n o/r main true 2>/dev/null | { cat >/dev/null; : > $T/eof; } } &
+sleep 2; kill -TERM $(cat $T/opid); sleep 2
+check "after TERM a caller piping offload's stdout gets EOF within 2 s" '[[ -e $T/eof ]]'
+wait 2>/dev/null
+
 # Races: six dispatchers at cap-1, all willing to wait, with a slow (0.3 s) count and a run that
 # only shows up in the count once it is listed (~5 s after dispatch, as on GitHub). After 12 s
 # exactly one may have dispatched; the rest are stopped with TERM.
