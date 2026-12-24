@@ -14,7 +14,8 @@ setup() {
 T=$T
 case "\$*" in
   api*) print 0123456789abcdef0123456789abcdef01234567 ;;
-  *"run list"*"--json status"*) [[ -f \$T/countfail ]] && exit 1; cat \$T/count ;;
+  *"run list"*"--json status"*) [[ -f \$T/countfail ]] && exit 1; [[ -f \$T/countempty ]] && exit 0; cat \$T/count ;;
+  *"run view"*) print "in_progress null" ;;
   # Like GitHub, a dispatched run only shows up in the in-flight count once it is listed.
   *"workflow run"*) print x >> \$T/dispatched; print x >> \$T/pending ;;
   *"run list"*displayTitle*) if [[ -s \$T/pending ]]; then k=\$(wc -l < \$T/pending); : > \$T/pending; print \$(( \$(cat \$T/count) + k )) > \$T/count; fi; print 4242 ;;
@@ -62,6 +63,26 @@ OFFLOAD_CAP_WAIT=1 run; rc=$?
 check "waits for a live holder, then dispatches" '(( rc == 0 )) && [[ $(wc -l < $T/dispatched) -eq 1 ]]'
 wait $holder 2>/dev/null
 
+setup; touch $T/countempty
+OFFLOAD_CAP_WAIT=0 run; rc=$?
+check "a count that prints nothing never dispatches" '(( rc == 75 )) && [[ ! -s $T/dispatched ]]'
+
+# While waiting at the cap, the lock is free for others (it is held only around a count).
+setup; print 6 > $T/count
+HOME=$T/home PATH=$T/bin:$PATH OFFLOAD_CAP_WAIT=1 OFFLOAD_CAP_POLL=3 zsh $helper -n o/r main true >/dev/null 2>&1 & p=$!
+sleep 1.5
+lockfree; free=$?
+kill -TERM $p 2>/dev/null; wait $p 2>/dev/null
+check "the lock is not held while waiting at the cap" '(( free == 0 ))'
+
+# Without -n, the lock is released once the run is listed, before the long wait for its result.
+setup; print 2 > $T/count
+HOME=$T/home PATH=$T/bin:$PATH OFFLOAD_CAP_WAIT=0 OFFLOAD_POLL=30 zsh $helper o/r main true >/dev/null 2>&1 & p=$!
+sleep 8
+lockfree; free=$?
+kill -TERM $p 2>/dev/null; wait $p 2>/dev/null
+check "without -n the lock is released while waiting for the result" '(( free == 0 )) && [[ $(wc -l < $T/dispatched) -eq 1 ]]'
+
 # Races: six dispatchers at cap-1, all willing to wait, with a slow (0.3 s) count and a run that
 # only shows up in the count once it is listed (~5 s after dispatch, as on GitHub). After 12 s
 # exactly one may have dispatched; the rest are stopped with TERM.
@@ -71,7 +92,7 @@ for trial in {1..3}; do
   sed -i.bak 's|cat \$T/count|sleep 0.3; cat $T/count|' $T/bin/gh
   pids=()
   for k in {1..6}; do
-    HOME=$T/home PATH=$T/bin:$PATH OFFLOAD_CAP_WAIT=1 OFFLOAD_CAP_POLL=1 perl -e '$SIG{INT}=$SIG{TERM}="DEFAULT"; exec @ARGV' zsh $helper -n o/r main true >/dev/null 2>&1 & pids+=$!
+    HOME=$T/home PATH=$T/bin:$PATH OFFLOAD_CAP_WAIT=1 OFFLOAD_CAP_POLL=1 perl -e '$SIG{INT}=$SIG{TERM}=$SIG{HUP}="DEFAULT"; exec @ARGV' zsh $helper -n o/r main true >/dev/null 2>&1 & pids+=$!
   done
   sleep 12
   for q in $pids; do kill -TERM $q 2>/dev/null; done
@@ -86,11 +107,11 @@ OFFLOAD_CAP_WAIT=1 run; rc=$?
 check "waits, then dispatches once a slot frees" '(( rc == 0 )) && [[ $(wc -l < $T/dispatched) -eq 1 ]]'
 
 # A TERM or INT while holding the lock (slow count) must end the run: no dispatch, no lock left.
-for sig in TERM INT; do
+for sig in TERM INT HUP; do
   setup; print 2 > $T/count
   sed -i.bak 's|cat \$T/count|sleep 3; cat $T/count|' $T/bin/gh 2>/dev/null || sed -i '' 's|cat \$T/count|sleep 3; cat $T/count|' $T/bin/gh
   # Start offload itself (not a subshell) with INT/TERM at default: async jobs inherit an ignored INT.
-  HOME=$T/home PATH=$T/bin:$PATH OFFLOAD_CAP_WAIT=0 perl -e '$SIG{INT}=$SIG{TERM}="DEFAULT"; exec @ARGV' zsh $helper -n o/r main true >/dev/null 2>$T/err & p=$!
+  HOME=$T/home PATH=$T/bin:$PATH OFFLOAD_CAP_WAIT=0 perl -e '$SIG{INT}=$SIG{TERM}=$SIG{HUP}="DEFAULT"; exec @ARGV' zsh $helper -n o/r main true >/dev/null 2>$T/err & p=$!
   sleep 1; kill -$sig $p; sleep 4
   kill -0 $p 2>/dev/null && { kill -KILL $p 2>/dev/null; alive=1; } || alive=0
   wait $p 2>/dev/null
@@ -100,7 +121,7 @@ for sig in TERM INT; do
 done
 # A TERM while waiting at the cap ends it too.
 setup; print 6 > $T/count
-HOME=$T/home PATH=$T/bin:$PATH OFFLOAD_CAP_WAIT=1 OFFLOAD_CAP_POLL=1 perl -e '$SIG{INT}=$SIG{TERM}="DEFAULT"; exec @ARGV' zsh $helper -n o/r main true >/dev/null 2>$T/err & p=$!
+HOME=$T/home PATH=$T/bin:$PATH OFFLOAD_CAP_WAIT=1 OFFLOAD_CAP_POLL=1 perl -e '$SIG{INT}=$SIG{TERM}=$SIG{HUP}="DEFAULT"; exec @ARGV' zsh $helper -n o/r main true >/dev/null 2>$T/err & p=$!
 sleep 2; kill -TERM $p; sleep 3
 kill -0 $p 2>/dev/null && { kill -KILL $p 2>/dev/null; alive=1; } || alive=0
 wait $p 2>/dev/null

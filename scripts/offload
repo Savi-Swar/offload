@@ -80,7 +80,7 @@ while :; do
   if zsystem flock -t 0 -f lockfd "$lockf" 2>/dev/null; then
     held=1
     if n=$(gh run list -R "$OFFLOAD_REPO" -w run.yml -L 100 --json status \
-             -q '[.[] | select(.status != "completed")] | length' 2>/dev/null) && [[ $n == <-> ]]; then
+             -q '[.[] | select(.status != "completed")] | length' 2>/dev/null) && [[ $n == [0-9]## ]]; then
       (( n < cap )) && break
       print -u2 "offload: $n runs in flight (cap $cap); waiting"
     else
