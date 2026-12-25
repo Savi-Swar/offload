@@ -60,8 +60,26 @@ jobs:
       cmd: 'sudo sh -c "mkdir -m 700 \"$OUT/sub\"; echo root""file-ok > \"$OUT/sub/rootfile.txt\"; chmod 600 \"$OUT/sub/rootfile.txt\""; echo wrote-rootfile'
       tag: selftest-rootfile
 
+  orphan:
+    # A child left behind (here holding stdout) must not keep the step running (2026-12-25).
+    uses: ./.github/workflows/run.yml
+    with:
+      repo: ${{ github.repository }}
+      ref: ${{ github.sha }}
+      cmd: "sleep 900 & echo orphan-started"
+      tag: selftest-orphan
+  orphantimeout:
+    # The same after a timeout: rc 124, and the step ends at the timeout, not the job limit.
+    uses: ./.github/workflows/run.yml
+    with:
+      repo: ${{ github.repository }}
+      ref: ${{ github.sha }}
+      cmd: "sleep 900 & echo orphan-timeout-started; sleep 900"
+      timeout_min: "1"
+      tag: selftest-orphantimeout
+
   check:
-    needs: [pass, fail, arm, badref, rootfile]
+    needs: [pass, fail, arm, badref, rootfile, orphan, orphantimeout]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/download-artifact@v4
@@ -75,6 +93,8 @@ jobs:
           ARM_RC: ${{ needs.arm.outputs.rc }}
           BADREF_RC: ${{ needs.badref.outputs.rc }}
           ROOTFILE_RC: ${{ needs.rootfile.outputs.rc }}
+          ORPHAN_RC: ${{ needs.orphan.outputs.rc }}
+          ORPHANT_RC: ${{ needs.orphantimeout.outputs.rc }}
         run: |
           set -eu
           echo "pass=$PASS_RC fail=$FAIL_RC arm=$ARM_RC badref=$BADREF_RC"
@@ -83,6 +103,17 @@ jobs:
           test "$ARM_RC" = 0
           test "$BADREF_RC" = 128
           test "$ROOTFILE_RC" = 0
+          test "$ORPHAN_RC" = 0
+          test "$ORPHANT_RC" = 124
+          # each ended promptly and reaped its left-behind sleep
+          o=$(find out -maxdepth 1 -type d -name 'offload-*-selftest-orphan')
+          ot=$(find out -maxdepth 1 -type d -name 'offload-*-selftest-orphantimeout')
+          grep -q orphan-started "$o/offload.log"
+          grep -q orphan-timeout-started "$ot/offload.log"
+          grep -Eq '^--- reaped [1-9]' "$o/offload.log"
+          grep -Eq '^--- reaped [1-9]' "$ot/offload.log"
+          s1=$(sed -E 's/.*"seconds": ([0-9]+).*/\1/' "$o/offload.json"); test "$s1" -lt 30
+          s2=$(sed -E 's/.*"seconds": ([0-9]+).*/\1/' "$ot/offload.json"); test "$s2" -lt 120
           grep -qx rootfile-ok out/offload-*-selftest-rootfile/sub/rootfile.txt
           if grep -rq should-not-run out; then exit 1; fi
           grep -rq selftest-ok out
