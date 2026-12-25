@@ -256,6 +256,76 @@ setup; print 10 > $T/count
 OFFLOAD_CAP_WAIT=1 run; rc=$?
 check "waits, then dispatches once a slot frees" '(( rc == 0 )) && [[ $(wc -l < $T/dispatched) -eq 1 ]]'
 
+# Long-run priority (2026-12-25): a long run waiting for a base slot must not be starved by short runs.
+wd() { print $T/home/Projects/.offload/.long-wait; }
+# a live process standing in for a waiting long run; prints its pid and writes its marker
+fakewaiter() { mkdir -p $(wd); sleep 30 >/dev/null 2>&1 & local p=$!; : > $(wd)/$p; print $p; }
+
+setup; print 7 > $T/count; w=$(fakewaiter)
+OFFLOAD_CAP_WAIT=0 run; rc=$?
+check "while a long run waits, a short run does not burst" '(( rc == 75 )) && [[ ! -s $T/dispatched ]] && grep -q "long run is waiting" $T/err'
+setup; print 5 > $T/count; w=$(fakewaiter)
+OFFLOAD_CAP_WAIT=0 run; rc=$?
+check "while a long run waits, a short run leaves the last base slot (5 in flight)" '(( rc == 75 )) && [[ ! -s $T/dispatched ]]'
+setup; print 4 > $T/count; w=$(fakewaiter)
+OFFLOAD_CAP_WAIT=0 run; rc=$?
+check "while a long run waits, a short run still dispatches at 4 in flight" '(( rc == 0 )) && [[ $(wc -l < $T/dispatched) -eq 1 ]]'
+kill $w 2>/dev/null
+
+setup; print 7 > $T/count; mkdir -p $(wd); sleep 0.1 & dp=$!; wait $dp; : > $(wd)/$dp
+OFFLOAD_CAP_WAIT=0 run; rc=$?
+check "a dead waiter's marker is ignored and removed" '(( rc == 0 )) && [[ $(wc -l < $T/dispatched) -eq 1 && ! -e $(wd)/$dp ]]'
+setup; print 7 > $T/count; mkdir -p $(wd); : > $(wd)/notapid
+OFFLOAD_CAP_WAIT=0 run; rc=$?
+check "a marker that is not a pid is removed" '(( rc == 0 )) && [[ ! -e $(wd)/notapid ]]'
+
+# The starvation case itself: a long run waits at 6; short runs arrive while the count drains.
+setup; print 6 > $T/count
+TMO=60 OFFLOAD_CAP_WAIT=1 run & lp=$!
+sleep 2.5
+check "a waiting long run leaves a marker" '[[ -n $(print $(wd)/*(N)) ]]'
+print 5 > $T/count
+OFFLOAD_CAP_WAIT=0 run; src=$?
+for _ in {1..8}; do [[ -s $T/dispatched ]] && break; sleep 0.5; done
+wait $lp; lrc=$?
+check "at 5 in flight the short run yields and the long run gets the slot" '(( src == 75 && lrc == 0 )) && [[ $(wc -l < $T/dispatched) -eq 1 ]]'
+check "the long run's marker is gone after it dispatches" '[[ -z $(print $(wd)/*(N)) ]]'
+
+setup; print 6 > $T/count
+TMO=60 OFFLOAD_CAP_WAIT=0 run; rc=$?
+check "a long run that gives up (75) leaves no marker" '(( rc == 75 )) && [[ -z $(print $(wd)/*(N)) ]]'
+setup; print 10 > $T/count
+OFFLOAD_CAP_WAIT=1 run & sp=$!
+sleep 2.5
+check "a short run waiting at the cap does not join the long-run queue" '[[ -z $(print $(wd)/*(N)) ]] && kill -0 $sp'
+kill $sp 2>/dev/null; wait $sp 2>/dev/null
+# Without -n offload stays to watch its run; the dispatched long run must not keep its place in the queue.
+setup; print 6 > $T/count
+HOME=$T/home PATH=$T/bin:$PATH OFFLOAD_CAP_POLL=1 OFFLOAD_CAP_WAIT=1 OFFLOAD_POLL=1 zsh $helper -t 60 o/r main true >/dev/null 2>$T/err & wp=$!
+sleep 2.5; print 5 > $T/count
+for _ in {1..10}; do [[ -s $T/dispatched ]] && break; sleep 0.5; done; sleep 1
+check "a long run watching its dispatched run has left the queue" '[[ -s $T/dispatched && -z $(print $(wd)/*(N)) ]] && kill -0 $wp'
+kill $wp 2>/dev/null; wait $wp 2>/dev/null
+
+# Two long waiters: the older one is served first.
+setup; print 6 > $T/count; w=$(fakewaiter); sleep 1.1
+TMO=60 OFFLOAD_CAP_WAIT=1 run & lp=$!
+sleep 2.5; print 5 > $T/count; sleep 3
+check "a younger long waiter yields the last base slot to the older one" '[[ ! -s $T/dispatched ]]'
+kill $w 2>/dev/null; wait $lp; lrc=$?
+check "once the older waiter is gone the younger one dispatches" '(( lrc == 0 )) && [[ $(wc -l < $T/dispatched) -eq 1 ]]'
+
+# Queue order is join order: a waiter that polls often must not lose its place to one that polls
+# less often (the marker is written once, not re-touched on each poll; Verifier 2, 2026-12-25).
+setup; print 6 > $T/count
+HOME=$T/home PATH=$T/bin:$PATH OFFLOAD_CAP_POLL=1 OFFLOAD_CAP_WAIT=1 zsh $helper -n -t 60 o/r main true >/dev/null 2>$T/err1 & p1=$!
+sleep 1.5
+HOME=$T/home PATH=$T/bin:$PATH OFFLOAD_CAP_POLL=4 OFFLOAD_CAP_WAIT=1 zsh $helper -n -t 60 o/r main true >/dev/null 2>$T/err2 & p2=$!
+sleep 6; print 5 > $T/count
+for _ in {1..20}; do grep -q actions/runs $T/err1 $T/err2 2>/dev/null && break; sleep 0.5; done
+check "of two long waiters, the one that joined first dispatches first, though it polls more often" 'grep -q actions/runs $T/err1 && ! grep -q actions/runs $T/err2'
+kill $p1 $p2 2>/dev/null; wait $p1 $p2 2>/dev/null
+
 # A TERM or INT while holding the lock (slow count) must end the run: no dispatch, no lock left.
 for sig in TERM INT HUP; do
   setup; print 2 > $T/count

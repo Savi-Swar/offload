@@ -16,6 +16,8 @@
 #   (default 10) may run while no CI run is queued in the owner's recently pushed repos (account
 #   limit is 20 jobs; 2026-12-24). The check holds at dispatch only: a burst run keeps its runner
 #   for its life, so only runs with -t at most OFFLOAD_BURST_MAXMIN (default 20) may burst.
+#   A long run that has to wait queues for a base slot: while one waits, nobody bursts and every
+#   other dispatch leaves one base slot free, which the oldest waiting long run takes (2026-12-25).
 #   That check is cached for OFFLOAD_IDLE_TTL seconds (default 120) and fails closed.
 #   Setting OFFLOAD_MAX alone turns the burst off (OFFLOAD_BURST then defaults to it). A kernel lock (flock on
 #   ~/Projects/.offload/.dispatch.flock) is held from the count until the new run is listed,
@@ -54,7 +56,8 @@ release() { [[ -n $held ]] && zsystem flock -u "$lockfd" 2>/dev/null; held=""; }
 # Sleep in the background and wait for it, so a signal to offload alone is acted on at once.
 spid=""
 nap() { sleep "$1" & spid=$!; wait $spid; spid=""; }
-cleanup() { [[ -n $spid ]] && kill $spid 2>/dev/null; release; }
+waitmark=""  # this run's entry in the long-run wait queue, if any
+cleanup() { [[ -n $spid ]] && kill $spid 2>/dev/null; [[ -n $waitmark ]] && rm -f "$waitmark"; release; }
 # exit (not return) on a signal, so a stopped dispatch never carries on; exit runs the EXIT trap.
 trap cleanup EXIT
 trap 'exit 130' INT
@@ -106,6 +109,19 @@ ci_idle() {
   print "$now $v" > $idlef
   [[ $v == idle ]]
 }
+# Long runs (-t over OFFLOAD_BURST_MAXMIN) can use base slots only, so a stream of short runs
+# could keep the count at 6 or more and starve them (exchange, 2026-12-25). A long run that has to
+# wait joins a queue of live-pid markers. While any long run waits: nobody bursts, and every run
+# but the oldest waiter leaves one base slot free, which the oldest waiter takes next.
+waitdir=~/Projects/.offload/.long-wait
+oldest_waiter() {  # prints the oldest live marker (dead ones are removed); empty if none
+  local f p
+  for f in $waitdir/*(N.Om); do
+    p=${f:t}
+    if [[ $p == <-> ]] && kill -0 $p 2>/dev/null; then print -r -- $f; return; fi
+    rm -f $f
+  done
+}
 # A kernel flock, not a lock file: the kernel drops it when the holder exits or is killed,
 # so there is no stale lock, no takeover and no question of whose lock is on disk.
 lockf=~/Projects/.offload/.dispatch.flock
@@ -118,8 +134,19 @@ while :; do
     held=1 got=1 everheld=1
     if n=$(gh run list -R "$OFFLOAD_REPO" -w run.yml -L 100 --json status \
              -q '[.[] | select(.status != "completed")] | length' 2>/dev/null) && [[ $n == [0-9]## ]]; then
-      (( n < cap )) && break
-      (( n < burst )) && ci_idle && break
+      ow=$(oldest_waiter)
+      if [[ -z $ow ]]; then
+        (( n < cap )) && break
+        (( n < burst )) && ci_idle && break
+      elif [[ $ow == $waitmark ]]; then
+        (( n < cap )) && break
+      else
+        (( n < cap - 1 )) && break
+        print -u2 "offload: a long run is waiting for a base slot; leaving it one"
+      fi
+      if (( tmo > burstmax )) && [[ -z $waitmark ]]; then
+        mkdir -p $waitdir && waitmark=$waitdir/$$ && : > $waitmark
+      fi
       if (( n < burst )); then print -u2 "offload: $n runs in flight (cap $cap; burst to $burst only while no CI run is queued); waiting"
       else print -u2 "offload: $n runs in flight (cap $burst); waiting"; fi
     else
@@ -137,6 +164,7 @@ while :; do
   if [[ -n ${OFFLOAD_CAP_POLL:-} ]]; then nap "$OFFLOAD_CAP_POLL"; elif [[ -z $got ]]; then nap 2; else nap 60; fi
 done
 
+[[ -n $waitmark ]] && rm -f "$waitmark" && waitmark=""
 gh workflow run run.yml -R "$OFFLOAD_REPO" -f repo="$repo" -f ref="$ref" -f cmd="$cmd" \
   -f runner="$runner" -f timeout_min="$tmo" -f tag="$tag" || exit 70
 
