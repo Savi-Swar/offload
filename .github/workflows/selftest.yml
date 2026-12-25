@@ -78,8 +78,17 @@ jobs:
       timeout_min: "1"
       tag: selftest-orphantimeout
 
+  orphanterm:
+    # A left-behind child that ignores TERM must still be gone after the step (KILL follows TERM).
+    uses: ./.github/workflows/run.yml
+    with:
+      repo: ${{ github.repository }}
+      ref: ${{ github.sha }}
+      cmd: "bash -c 'trap \"\" TERM; sleep 900' & echo orphan-term-started"
+      tag: selftest-orphanterm
+
   check:
-    needs: [pass, fail, arm, badref, rootfile, orphan, orphantimeout]
+    needs: [pass, fail, arm, badref, rootfile, orphan, orphantimeout, orphanterm]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/download-artifact@v4
@@ -95,6 +104,7 @@ jobs:
           ROOTFILE_RC: ${{ needs.rootfile.outputs.rc }}
           ORPHAN_RC: ${{ needs.orphan.outputs.rc }}
           ORPHANT_RC: ${{ needs.orphantimeout.outputs.rc }}
+          ORPHANTERM_RC: ${{ needs.orphanterm.outputs.rc }}
         run: |
           set -eu
           echo "pass=$PASS_RC fail=$FAIL_RC arm=$ARM_RC badref=$BADREF_RC"
@@ -116,6 +126,12 @@ jobs:
           grep -Eq '^--- reaped [0-9]+ ' "$ot/offload.log"
           s1=$(sed -E 's/.*"seconds": ([0-9]+).*/\1/' "$o/offload.json"); test "$s1" -lt 30
           s2=$(sed -E 's/.*"seconds": ([0-9]+).*/\1/' "$ot/offload.json"); test "$s2" -lt 120
+          test "$ORPHANTERM_RC" = 0
+          oterm=$(find out -maxdepth 1 -type d -name 'offload-*-selftest-orphanterm')
+          grep -q orphan-term-started "$oterm/offload.log"
+          grep -Eq '^--- reaped [1-9]' "$oterm/offload.log"
+          # nothing the command left behind survives the step, a TERM-ignoring child included
+          for d in "$o" "$ot" "$oterm"; do grep -qx -- '--- alive after the group kill: 0' "$d/offload.log"; done
           grep -qx rootfile-ok out/offload-*-selftest-rootfile/sub/rootfile.txt
           if grep -rq should-not-run out; then exit 1; fi
           grep -rq selftest-ok out

@@ -104,8 +104,10 @@ jobs:
           if [ "$left" -gt 0 ]; then
             kill -TERM -- "-$pid" 2>/dev/null; sleep 2; kill -KILL -- "-$pid" 2>/dev/null
           fi
-          sleep 1  # let tail print the last lines before the summary
+          sleep 1  # let tail print the last lines, and the killed processes exit, before the summary
+          alive=$(ps -eo pgid=,stat= | awk -v g="$pid" '$1 == g && $2 !~ /^Z/' | wc -l)
           echo "--- reaped $left process(es) left in the command's group" | tee -a "$OUT/offload.log"
+          echo "--- alive after the group kill: $alive" | tee -a "$OUT/offload.log"
           echo "--- rc=$rc seconds=$secs" | tee -a "$OUT/offload.log"
           printf '{"rc": %d, "seconds": %d, "commit": "%s"}\n' "$rc" "$secs" "$(git rev-parse HEAD)" > "$OUT/offload.json"
           echo "rc=$rc" >> "$GITHUB_OUTPUT"
