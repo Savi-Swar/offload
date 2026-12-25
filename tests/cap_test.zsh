@@ -2,18 +2,23 @@
 # Tests the in-flight cap gate in scripts/offload with a stub gh (no network).
 # Run: zsh tests/cap_test.zsh   (exit 0 = all pass)
 set -u
+# An exported setting would make the default checks test the variable, not the default.
+unset OFFLOAD_MAX OFFLOAD_BURST OFFLOAD_IDLE_TTL OFFLOAD_BURST_MAXMIN OFFLOAD_CAP_WAIT OFFLOAD_CAP_POLL
 here=${0:A:h}; helper=$here/../scripts/offload
 fails=0
 check() { if eval "$2"; then print "ok   $1"; else print "FAIL $1"; fails=$((fails+1)); fi }
 
 setup() {
   T=$(mktemp -d); mkdir -p $T/bin $T/home
-  print 0 > $T/count; : > $T/dispatched
+  print 0 > $T/count; print 0 > $T/queued; : > $T/dispatched
   cat > $T/bin/gh <<STUB
 #!/bin/zsh
 T=$T
 case "\$*" in
+  *"api users/"*repos*) print x >> \$T/repocalls; [[ -f \$T/repofail ]] && exit 1; [[ -f \$T/repoempty ]] && exit 0; print o/a; print o/b ;;
   api*) print 0123456789abcdef0123456789abcdef01234567 ;;
+  *"run list"*"-R o/b"*"-s queued"*) print x >> \$T/queuedcalls; [[ -f \$T/queuedfail ]] && exit 1; [[ -f \$T/queued_b ]] && cat \$T/queued_b || cat \$T/queued ;;
+  *"run list"*"-s queued"*) print x >> \$T/queuedcalls; cat \$T/queued ;;
   *"run list"*"--json status"*) print x >> \$T/countcalls; [[ -f \$T/countfail ]] && exit 1; [[ -f \$T/countempty ]] && exit 0; cat \$T/count ;;
   *"run view"*) print x >> \$T/viewcalls; print "in_progress null" ;;
   # Like GitHub, a dispatched run only shows up in the in-flight count once it is listed.
@@ -24,7 +29,8 @@ esac
 STUB
   chmod +x $T/bin/gh
 }
-run() { HOME=$T/home PATH=$T/bin:$PATH OFFLOAD_CAP_POLL=1 zsh $helper -n o/r main true >/dev/null 2>$T/err; }
+# -t 15: short enough to burst (OFFLOAD_BURST_MAXMIN, default 20); TMO overrides it.
+run() { HOME=$T/home PATH=$T/bin:$PATH OFFLOAD_CAP_POLL=1 zsh $helper -n -t ${TMO:-15} o/r main true >/dev/null 2>$T/err; }
 lockf() { print $T/home/Projects/.offload/.dispatch.flock; }
 # 0 if nobody holds the dispatch flock
 lockfree() { zsh -c 'zmodload zsh/system; zsystem flock -t 0 -f fd "$1"' _ "$(lockf)" 2>/dev/null; }
@@ -36,7 +42,76 @@ OFFLOAD_CAP_WAIT=0 run; rc=$?
 check "below the cap dispatches" '(( rc == 0 )) && [[ $(wc -l < $T/dispatched) -eq 1 ]]'
 check "lock released after dispatch" 'lockfree'
 
+setup; print 5 > $T/count; print 3 > $T/queued
+OFFLOAD_CAP_WAIT=0 run; rc=$?
+check "below the base cap of 6 dispatches without asking about CI" '(( rc == 0 )) && [[ $(wc -l < $T/dispatched) -eq 1 && ! -e $T/queuedcalls && ! -e $T/repocalls ]]'
+
+setup; print 6 > $T/count; print 1 > $T/queued
+OFFLOAD_CAP_WAIT=0 run; rc=$?
+check "at the base cap with a CI run queued exits 75" '(( rc == 75 )) && [[ ! -s $T/dispatched ]]'
+check "busy message names the burst rule" 'grep -q "burst to 10 only while no CI run is queued" $T/err'
+
 setup; print 6 > $T/count
+OFFLOAD_CAP_WAIT=0 run; rc=$?
+check "at the base cap with no CI queued bursts" '(( rc == 0 )) && [[ $(wc -l < $T/dispatched) -eq 1 ]]'
+
+setup; print 9 > $T/count
+OFFLOAD_CAP_WAIT=0 run; rc=$?
+check "default burst: 9 in flight still dispatches while CI is idle" '(( rc == 0 )) && [[ $(wc -l < $T/dispatched) -eq 1 ]]'
+
+setup; print 6 > $T/count; : > $T/repofail
+OFFLOAD_CAP_WAIT=0 run; rc=$?
+check "the CI check fails closed" '(( rc == 75 )) && [[ ! -s $T/dispatched ]]'
+
+setup; print 6 > $T/count
+OFFLOAD_CAP_WAIT=0 run; print 6 > $T/count; OFFLOAD_CAP_WAIT=0 run; rc=$?
+check "the CI check is cached between dispatchers" '(( rc == 0 )) && [[ $(wc -l < $T/repocalls) -eq 1 && $(wc -l < $T/dispatched) -eq 2 ]]'
+
+setup; print 6 > $T/count
+OFFLOAD_IDLE_TTL=0 OFFLOAD_CAP_WAIT=0 run; print 6 > $T/count; OFFLOAD_IDLE_TTL=0 OFFLOAD_CAP_WAIT=0 run; rc=$?
+check "an expired cache asks again" '[[ $(wc -l < $T/repocalls) -eq 2 ]]'
+
+setup; print 6 > $T/count; print 1 > $T/queued_b
+OFFLOAD_CAP_WAIT=0 run; rc=$?
+check "a queued run in the second repo blocks the burst" '(( rc == 75 )) && [[ ! -s $T/dispatched && $(wc -l < $T/queuedcalls) -eq 2 ]]'
+
+setup; print 6 > $T/count; : > $T/queuedfail
+OFFLOAD_CAP_WAIT=0 run; rc=$?
+check "a failed queued-runs read counts as busy" '(( rc == 75 )) && [[ ! -s $T/dispatched ]]'
+
+setup; print 6 > $T/count; : > $T/repoempty
+OFFLOAD_CAP_WAIT=0 run; rc=$?
+check "an empty repo list counts as busy" '(( rc == 75 )) && [[ ! -s $T/dispatched ]]'
+
+setup; print 6 > $T/count; print 1 > $T/queued
+OFFLOAD_CAP_WAIT=0 run; print 0 > $T/queued; OFFLOAD_CAP_WAIT=0 run; rc=$?
+check "a cached busy verdict holds for the next dispatcher" '(( rc == 75 )) && [[ ! -s $T/dispatched && $(wc -l < $T/repocalls) -eq 1 ]]'
+
+setup; print 6 > $T/count
+TMO=60 OFFLOAD_CAP_WAIT=0 run; rc=$?
+check "a run longer than OFFLOAD_BURST_MAXMIN never bursts" '(( rc == 75 )) && [[ ! -s $T/dispatched && ! -e $T/repocalls ]]'
+
+setup; print 6 > $T/count
+TMO=21 OFFLOAD_CAP_WAIT=0 run; rc=$?
+check "the default burst length is 20: -t 21 never bursts" '(( rc == 75 )) && [[ ! -s $T/dispatched && ! -e $T/repocalls ]]'
+
+setup; print 6 > $T/count
+OFFLOAD_BURST_MAXMIN=60 TMO=60 OFFLOAD_CAP_WAIT=0 run; rc=$?
+check "OFFLOAD_BURST_MAXMIN is read: 60 lets -t 60 burst" '(( rc == 0 )) && [[ $(wc -l < $T/dispatched) -eq 1 ]]'
+
+setup
+TMO=abc OFFLOAD_CAP_WAIT=0 run; rc=$?
+check "a non-number -t is refused" '(( rc == 2 )) && [[ ! -s $T/dispatched ]]'
+
+setup; print 6 > $T/count
+TMO=20 OFFLOAD_CAP_WAIT=0 run; rc=$?
+check "a run of exactly OFFLOAD_BURST_MAXMIN may burst" '(( rc == 0 )) && [[ $(wc -l < $T/dispatched) -eq 1 ]]'
+
+setup; print 3 > $T/count
+OFFLOAD_MAX=3 OFFLOAD_BURST=5 OFFLOAD_CAP_WAIT=0 run; rc=$?
+check "OFFLOAD_BURST above OFFLOAD_MAX bursts while idle" '(( rc == 0 )) && [[ $(wc -l < $T/dispatched) -eq 1 ]]'
+
+setup; print 10 > $T/count
 OFFLOAD_CAP_WAIT=0 run; rc=$?
 check "at the cap exits 75" '(( rc == 75 ))'
 check "at the cap does not dispatch" '[[ ! -s $T/dispatched ]]'
@@ -68,7 +143,7 @@ OFFLOAD_CAP_WAIT=0 run; rc=$?
 check "a count that prints nothing never dispatches" '(( rc == 75 )) && [[ ! -s $T/dispatched ]]'
 
 # While waiting at the cap, the lock is free for others (it is held only around a count).
-setup; print 6 > $T/count
+setup; print 10 > $T/count
 HOME=$T/home PATH=$T/bin:$PATH OFFLOAD_CAP_WAIT=1 OFFLOAD_CAP_POLL=3 zsh $helper -n o/r main true >/dev/null 2>&1 & p=$!
 sleep 1.5
 lockfree; free=$?
@@ -98,7 +173,7 @@ dispatched=$(wc -l < $T/dispatched); kill -TERM $p 2>/dev/null; wait $p 2>/dev/n
 check "default pacing retries a busy lock within seconds" '(( dispatched == 1 ))'
 
 # A TERM to offload alone during a default 60 s wait at the cap is acted on at once.
-setup; print 6 > $T/count
+setup; print 10 > $T/count
 HOME=$T/home PATH=$T/bin:$PATH OFFLOAD_CAP_WAIT=1 perl -e '$SIG{INT}=$SIG{TERM}=$SIG{HUP}="DEFAULT"; exec @ARGV' zsh $helper -n o/r main true >/dev/null 2>&1 & p=$!
 sleep 2; kill -TERM $p; sleep 2
 kill -0 $p 2>/dev/null && { kill -KILL $p 2>/dev/null; alive=1; } || alive=0
@@ -125,7 +200,7 @@ wait $p 2>/dev/null
 check "TERM to offload alone during the result wait ends it within 2 s" '(( alive == 0 )) && [[ $(wc -l < $T/dispatched) -eq 1 ]]'
 
 # The sleeper is killed with offload, so a caller reading its stdout through a pipe gets EOF at once.
-setup; print 6 > $T/count
+setup; print 10 > $T/count
 { sh -c 'echo $$ > "$1"; shift; exec "$@"' _ $T/opid env HOME=$T/home PATH=$T/bin:$PATH OFFLOAD_CAP_WAIT=1 perl -e '$SIG{INT}=$SIG{TERM}=$SIG{HUP}="DEFAULT"; exec @ARGV' zsh $helper -n o/r main true 2>/dev/null | { cat >/dev/null; : > $T/eof; } } &
 sleep 2; kill -TERM $(cat $T/opid); sleep 2
 check "after TERM a caller piping offload's stdout gets EOF within 2 s" '[[ -e $T/eof ]]'
@@ -156,25 +231,27 @@ sleep 2; kill -TERM $(cat $T/opid); sleep 2
 check "after TERM a caller piping offload wait's stdout gets EOF within 2 s" '[[ -e $T/eof ]]'
 wait 2>/dev/null
 
-# Races: six dispatchers at cap-1, all willing to wait, with a slow (0.3 s) count and a run that
+# Races (twice: at the base cap-1 with default -t 60 racers, and at the burst cap-1 with -t 15
+# racers, so the CI check and its cache file are under the race too): six dispatchers at cap-1, all willing to wait, with a slow (0.3 s) count and a run that
 # only shows up in the count once it is listed (~5 s after dispatch, as on GitHub). After 12 s
 # exactly one may have dispatched; the rest are stopped with TERM.
 overs=0
-for trial in {1..3}; do
-  setup; print 5 > $T/count
+for spec in "5 60" "9 15" "5 60" "9 15" "5 60" "9 15"; do
+  start=${spec% *} rt=${spec#* }
+  setup; print $start > $T/count
   sed -i.bak 's|cat \$T/count|sleep 0.3; cat $T/count|' $T/bin/gh
   pids=()
   for k in {1..6}; do
-    HOME=$T/home PATH=$T/bin:$PATH OFFLOAD_CAP_WAIT=1 OFFLOAD_CAP_POLL=1 perl -e '$SIG{INT}=$SIG{TERM}=$SIG{HUP}="DEFAULT"; exec @ARGV' zsh $helper -n o/r main true >/dev/null 2>&1 & pids+=$!
+    HOME=$T/home PATH=$T/bin:$PATH OFFLOAD_CAP_WAIT=1 OFFLOAD_CAP_POLL=1 perl -e '$SIG{INT}=$SIG{TERM}=$SIG{HUP}="DEFAULT"; exec @ARGV' zsh $helper -n -t $rt o/r main true >/dev/null 2>&1 & pids+=$!
   done
   sleep 12
   for q in $pids; do kill -TERM $q 2>/dev/null; done
   for q in $pids; do wait $q 2>/dev/null; done
   (( $(wc -l < $T/dispatched) == 1 )) || overs=$((overs+1))
 done
-check "six waiting dispatchers at cap-1: exactly one dispatch in 3 of 3 trials" '(( overs == 0 ))'
+check "six waiting dispatchers at cap-1 (base and burst): exactly one dispatch in 6 of 6 trials" '(( overs == 0 ))'
 
-setup; print 6 > $T/count
+setup; print 10 > $T/count
 ( sleep 2; print 1 > $T/count ) &
 OFFLOAD_CAP_WAIT=1 run; rc=$?
 check "waits, then dispatches once a slot frees" '(( rc == 0 )) && [[ $(wc -l < $T/dispatched) -eq 1 ]]'
@@ -193,7 +270,7 @@ for sig in TERM INT HUP; do
   check "$sig during the count leaves no lock" 'lockfree'
 done
 # A TERM while waiting at the cap ends it too.
-setup; print 6 > $T/count
+setup; print 10 > $T/count
 HOME=$T/home PATH=$T/bin:$PATH OFFLOAD_CAP_WAIT=1 OFFLOAD_CAP_POLL=1 perl -e '$SIG{INT}=$SIG{TERM}=$SIG{HUP}="DEFAULT"; exec @ARGV' zsh $helper -n o/r main true >/dev/null 2>$T/err & p=$!
 sleep 2; kill -TERM $p; sleep 3
 kill -0 $p 2>/dev/null && { kill -KILL $p 2>/dev/null; alive=1; } || alive=0
