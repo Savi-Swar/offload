@@ -315,6 +315,17 @@ check "a younger long waiter yields the last base slot to the older one" '[[ ! -
 kill $w 2>/dev/null; wait $lp; lrc=$?
 check "once the older waiter is gone the younger one dispatches" '(( lrc == 0 )) && [[ $(wc -l < $T/dispatched) -eq 1 ]]'
 
+# Queue order is join order: a waiter that polls often must not lose its place to one that polls
+# less often (the marker is written once, not re-touched on each poll; Verifier 2, 2026-12-25).
+setup; print 6 > $T/count
+HOME=$T/home PATH=$T/bin:$PATH OFFLOAD_CAP_POLL=1 OFFLOAD_CAP_WAIT=1 zsh $helper -n -t 60 o/r main true >/dev/null 2>$T/err1 & p1=$!
+sleep 1.5
+HOME=$T/home PATH=$T/bin:$PATH OFFLOAD_CAP_POLL=4 OFFLOAD_CAP_WAIT=1 zsh $helper -n -t 60 o/r main true >/dev/null 2>$T/err2 & p2=$!
+sleep 6; print 5 > $T/count
+for _ in {1..20}; do grep -q actions/runs $T/err1 $T/err2 2>/dev/null && break; sleep 0.5; done
+check "of two long waiters, the one that joined first dispatches first, though it polls more often" 'grep -q actions/runs $T/err1 && ! grep -q actions/runs $T/err2'
+kill $p1 $p2 2>/dev/null; wait $p1 $p2 2>/dev/null
+
 # A TERM or INT while holding the lock (slow count) must end the run: no dispatch, no lock left.
 for sig in TERM INT HUP; do
   setup; print 2 > $T/count
