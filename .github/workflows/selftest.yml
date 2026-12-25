@@ -111,7 +111,9 @@ jobs:
           grep -q orphan-started "$o/offload.log"
           grep -q orphan-timeout-started "$ot/offload.log"
           grep -Eq '^--- reaped [1-9]' "$o/offload.log"
-          grep -Eq '^--- reaped [1-9]' "$ot/offload.log"
+          # GNU timeout signals its whole process group on expiry, so it kills the sleep itself;
+          # here the group kill may find nothing left. The point is the step ended at the timeout.
+          grep -Eq '^--- reaped [0-9]+ ' "$ot/offload.log"
           s1=$(sed -E 's/.*"seconds": ([0-9]+).*/\1/' "$o/offload.json"); test "$s1" -lt 30
           s2=$(sed -E 's/.*"seconds": ([0-9]+).*/\1/' "$ot/offload.json"); test "$s2" -lt 120
           grep -qx rootfile-ok out/offload-*-selftest-rootfile/sub/rootfile.txt
