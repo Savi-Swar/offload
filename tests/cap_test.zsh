@@ -92,6 +92,18 @@ TMO=60 OFFLOAD_CAP_WAIT=0 run; rc=$?
 check "a run longer than OFFLOAD_BURST_MAXMIN never bursts" '(( rc == 75 )) && [[ ! -s $T/dispatched && ! -e $T/repocalls ]]'
 
 setup; print 6 > $T/count
+TMO=21 OFFLOAD_CAP_WAIT=0 run; rc=$?
+check "the default burst length is 20: -t 21 never bursts" '(( rc == 75 )) && [[ ! -s $T/dispatched && ! -e $T/repocalls ]]'
+
+setup; print 6 > $T/count
+OFFLOAD_BURST_MAXMIN=60 TMO=60 OFFLOAD_CAP_WAIT=0 run; rc=$?
+check "OFFLOAD_BURST_MAXMIN is read: 60 lets -t 60 burst" '(( rc == 0 )) && [[ $(wc -l < $T/dispatched) -eq 1 ]]'
+
+setup
+TMO=abc OFFLOAD_CAP_WAIT=0 run; rc=$?
+check "a non-number -t is refused" '(( rc == 2 )) && [[ ! -s $T/dispatched ]]'
+
+setup; print 6 > $T/count
 TMO=20 OFFLOAD_CAP_WAIT=0 run; rc=$?
 check "a run of exactly OFFLOAD_BURST_MAXMIN may burst" '(( rc == 0 )) && [[ $(wc -l < $T/dispatched) -eq 1 ]]'
 
@@ -219,23 +231,25 @@ sleep 2; kill -TERM $(cat $T/opid); sleep 2
 check "after TERM a caller piping offload wait's stdout gets EOF within 2 s" '[[ -e $T/eof ]]'
 wait 2>/dev/null
 
-# Races: six dispatchers at cap-1, all willing to wait, with a slow (0.3 s) count and a run that
+# Races (twice: at the base cap-1 with default -t 60 racers, and at the burst cap-1 with -t 15
+# racers, so the CI check and its cache file are under the race too): six dispatchers at cap-1, all willing to wait, with a slow (0.3 s) count and a run that
 # only shows up in the count once it is listed (~5 s after dispatch, as on GitHub). After 12 s
 # exactly one may have dispatched; the rest are stopped with TERM.
 overs=0
-for trial in {1..3}; do
-  setup; print 5 > $T/count
+for spec in "5 60" "9 15" "5 60" "9 15" "5 60" "9 15"; do
+  start=${spec% *} rt=${spec#* }
+  setup; print $start > $T/count
   sed -i.bak 's|cat \$T/count|sleep 0.3; cat $T/count|' $T/bin/gh
   pids=()
   for k in {1..6}; do
-    HOME=$T/home PATH=$T/bin:$PATH OFFLOAD_CAP_WAIT=1 OFFLOAD_CAP_POLL=1 perl -e '$SIG{INT}=$SIG{TERM}=$SIG{HUP}="DEFAULT"; exec @ARGV' zsh $helper -n o/r main true >/dev/null 2>&1 & pids+=$!
+    HOME=$T/home PATH=$T/bin:$PATH OFFLOAD_CAP_WAIT=1 OFFLOAD_CAP_POLL=1 perl -e '$SIG{INT}=$SIG{TERM}=$SIG{HUP}="DEFAULT"; exec @ARGV' zsh $helper -n -t $rt o/r main true >/dev/null 2>&1 & pids+=$!
   done
   sleep 12
   for q in $pids; do kill -TERM $q 2>/dev/null; done
   for q in $pids; do wait $q 2>/dev/null; done
   (( $(wc -l < $T/dispatched) == 1 )) || overs=$((overs+1))
 done
-check "six waiting dispatchers at cap-1: exactly one dispatch in 3 of 3 trials" '(( overs == 0 ))'
+check "six waiting dispatchers at cap-1 (base and burst): exactly one dispatch in 6 of 6 trials" '(( overs == 0 ))'
 
 setup; print 10 > $T/count
 ( sleep 2; print 1 > $T/count ) &

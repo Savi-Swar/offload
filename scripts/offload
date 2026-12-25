@@ -39,7 +39,7 @@ while getopts "aLr:t:n" o; do
     L) runner=ubuntu-latest ;;
     r) runner=$OPTARG
        [[ $runner == (ubuntu-24.04|ubuntu-24.04-arm|ubuntu-latest|ubuntu-26.04|ubuntu-26.04-arm) ]] || { print -u2 "offload: unknown runner '$runner'"; exit 2; } ;;
-    t) tmo=$OPTARG ;;
+    t) tmo=$OPTARG; [[ $tmo == <1-> ]] || { print -u2 "offload: -t needs whole minutes"; exit 2; } ;;
     n) wait=0 ;;
     *) sed -n '2,20p' "$0"; exit 2 ;;
   esac
