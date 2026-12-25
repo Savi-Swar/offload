@@ -87,8 +87,17 @@ jobs:
       cmd: "bash -c 'trap \"\" TERM; sleep 900' & echo orphan-term-started"
       tag: selftest-orphanterm
 
+  orphangrace:
+    # TERM comes first and KILL only 2 s later, so a left-behind child can clean up (its trap logs a line).
+    uses: ./.github/workflows/run.yml
+    with:
+      repo: ${{ github.repository }}
+      ref: ${{ github.sha }}
+      cmd: "bash -c 'trap \"echo orphan-graceful; exit 0\" TERM; while :; do sleep 0.1; done' & echo orphan-grace-started"
+      tag: selftest-orphangrace
+
   check:
-    needs: [pass, fail, arm, badref, rootfile, orphan, orphantimeout, orphanterm]
+    needs: [pass, fail, arm, badref, rootfile, orphan, orphantimeout, orphanterm, orphangrace]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/download-artifact@v4
@@ -105,6 +114,7 @@ jobs:
           ORPHAN_RC: ${{ needs.orphan.outputs.rc }}
           ORPHANT_RC: ${{ needs.orphantimeout.outputs.rc }}
           ORPHANTERM_RC: ${{ needs.orphanterm.outputs.rc }}
+          ORPHANGRACE_RC: ${{ needs.orphangrace.outputs.rc }}
         run: |
           set -eu
           echo "pass=$PASS_RC fail=$FAIL_RC arm=$ARM_RC badref=$BADREF_RC"
@@ -131,7 +141,11 @@ jobs:
           grep -q orphan-term-started "$oterm/offload.log"
           grep -Eq '^--- reaped [1-9]' "$oterm/offload.log"
           # nothing the command left behind survives the step, a TERM-ignoring child included
-          for d in "$o" "$ot" "$oterm"; do grep -qx -- '--- alive after the group kill: 0' "$d/offload.log"; done
+          test "$ORPHANGRACE_RC" = 0
+          og=$(find out -maxdepth 1 -type d -name 'offload-*-selftest-orphangrace')
+          grep -q orphan-grace-started "$og/offload.log"
+          grep -qx orphan-graceful "$og/offload.log"  # its TERM trap ran before any KILL
+          for d in "$o" "$ot" "$oterm" "$og"; do grep -qx -- '--- alive after the group kill: 0' "$d/offload.log"; done
           grep -qx rootfile-ok out/offload-*-selftest-rootfile/sub/rootfile.txt
           if grep -rq should-not-run out; then exit 1; fi
           grep -rq selftest-ok out
