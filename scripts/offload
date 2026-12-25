@@ -13,8 +13,9 @@
 #   In-flight cap: before dispatching, offload counts this repo's queued + running run.yml
 #   runs and waits while OFFLOAD_MAX (default 6) or more are in flight, checking every 60 s
 #   for up to OFFLOAD_CAP_WAIT minutes (default 60), then exits 75. Burst: up to OFFLOAD_BURST
-#   (default 10) may run while no CI run is queued in the owner's recently pushed repos, so the
-#   extra slots never take runners CI is waiting for (account limit is 20 jobs; 2026-12-24).
+#   (default 10) may run while no CI run is queued in the owner's recently pushed repos (account
+#   limit is 20 jobs; 2026-12-24). The check holds at dispatch only: a burst run keeps its runner
+#   for its life, so only runs with -t at most OFFLOAD_BURST_MAXMIN (default 20) may burst.
 #   That check is cached for OFFLOAD_IDLE_TTL seconds (default 120) and fails closed.
 #   Setting OFFLOAD_MAX alone turns the burst off (OFFLOAD_BURST then defaults to it). A kernel lock (flock on
 #   ~/Projects/.offload/.dispatch.flock) is held from the count until the new run is listed,
@@ -81,8 +82,9 @@ ref=$sha
 # enforced here so that sessions dispatching in the same minute cannot overshoot it (Verifier 1, 2026-12-24).
 cap=${OFFLOAD_MAX:-6} capwait=${OFFLOAD_CAP_WAIT:-60}
 if [[ -n ${OFFLOAD_MAX:-} ]]; then burst=${OFFLOAD_BURST:-$cap}; else burst=${OFFLOAD_BURST:-10}; fi
-idlettl=${OFFLOAD_IDLE_TTL:-120}
-[[ $cap == <1-> && $capwait == <-> && $burst == <1-> && $idlettl == <-> ]] || { print -u2 "offload: OFFLOAD_MAX and OFFLOAD_BURST must be >= 1, OFFLOAD_CAP_WAIT minutes, OFFLOAD_IDLE_TTL seconds"; exit 2; }
+idlettl=${OFFLOAD_IDLE_TTL:-120} burstmax=${OFFLOAD_BURST_MAXMIN:-20}
+[[ $cap == <1-> && $capwait == <-> && $burst == <1-> && $idlettl == <-> && $burstmax == <-> ]] || { print -u2 "offload: OFFLOAD_MAX and OFFLOAD_BURST must be >= 1, OFFLOAD_CAP_WAIT and OFFLOAD_BURST_MAXMIN minutes, OFFLOAD_IDLE_TTL seconds"; exit 2; }
+(( tmo <= burstmax )) || burst=$cap  # a long run would hold a burst slot long after the check
 (( burst < cap )) && burst=$cap
 # ci_idle: 0 when no workflow run is queued in the owner's 8 most recently pushed repos (a queued
 # run means CI is waiting for a runner). Called only under the dispatch flock, so the cache file

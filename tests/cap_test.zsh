@@ -3,7 +3,7 @@
 # Run: zsh tests/cap_test.zsh   (exit 0 = all pass)
 set -u
 # An exported setting would make the default checks test the variable, not the default.
-unset OFFLOAD_MAX OFFLOAD_BURST OFFLOAD_IDLE_TTL OFFLOAD_CAP_WAIT OFFLOAD_CAP_POLL
+unset OFFLOAD_MAX OFFLOAD_BURST OFFLOAD_IDLE_TTL OFFLOAD_BURST_MAXMIN OFFLOAD_CAP_WAIT OFFLOAD_CAP_POLL
 here=${0:A:h}; helper=$here/../scripts/offload
 fails=0
 check() { if eval "$2"; then print "ok   $1"; else print "FAIL $1"; fails=$((fails+1)); fi }
@@ -15,8 +15,9 @@ setup() {
 #!/bin/zsh
 T=$T
 case "\$*" in
-  *"api users/"*repos*) print x >> \$T/repocalls; [[ -f \$T/repofail ]] && exit 1; print o/a; print o/b ;;
+  *"api users/"*repos*) print x >> \$T/repocalls; [[ -f \$T/repofail ]] && exit 1; [[ -f \$T/repoempty ]] && exit 0; print o/a; print o/b ;;
   api*) print 0123456789abcdef0123456789abcdef01234567 ;;
+  *"run list"*"-R o/b"*"-s queued"*) print x >> \$T/queuedcalls; [[ -f \$T/queuedfail ]] && exit 1; [[ -f \$T/queued_b ]] && cat \$T/queued_b || cat \$T/queued ;;
   *"run list"*"-s queued"*) print x >> \$T/queuedcalls; cat \$T/queued ;;
   *"run list"*"--json status"*) print x >> \$T/countcalls; [[ -f \$T/countfail ]] && exit 1; [[ -f \$T/countempty ]] && exit 0; cat \$T/count ;;
   *"run view"*) print x >> \$T/viewcalls; print "in_progress null" ;;
@@ -28,7 +29,8 @@ esac
 STUB
   chmod +x $T/bin/gh
 }
-run() { HOME=$T/home PATH=$T/bin:$PATH OFFLOAD_CAP_POLL=1 zsh $helper -n o/r main true >/dev/null 2>$T/err; }
+# -t 15: short enough to burst (OFFLOAD_BURST_MAXMIN, default 20); TMO overrides it.
+run() { HOME=$T/home PATH=$T/bin:$PATH OFFLOAD_CAP_POLL=1 zsh $helper -n -t ${TMO:-15} o/r main true >/dev/null 2>$T/err; }
 lockf() { print $T/home/Projects/.offload/.dispatch.flock; }
 # 0 if nobody holds the dispatch flock
 lockfree() { zsh -c 'zmodload zsh/system; zsystem flock -t 0 -f fd "$1"' _ "$(lockf)" 2>/dev/null; }
@@ -68,6 +70,30 @@ check "the CI check is cached between dispatchers" '(( rc == 0 )) && [[ $(wc -l 
 setup; print 6 > $T/count
 OFFLOAD_IDLE_TTL=0 OFFLOAD_CAP_WAIT=0 run; print 6 > $T/count; OFFLOAD_IDLE_TTL=0 OFFLOAD_CAP_WAIT=0 run; rc=$?
 check "an expired cache asks again" '[[ $(wc -l < $T/repocalls) -eq 2 ]]'
+
+setup; print 6 > $T/count; print 1 > $T/queued_b
+OFFLOAD_CAP_WAIT=0 run; rc=$?
+check "a queued run in the second repo blocks the burst" '(( rc == 75 )) && [[ ! -s $T/dispatched && $(wc -l < $T/queuedcalls) -eq 2 ]]'
+
+setup; print 6 > $T/count; : > $T/queuedfail
+OFFLOAD_CAP_WAIT=0 run; rc=$?
+check "a failed queued-runs read counts as busy" '(( rc == 75 )) && [[ ! -s $T/dispatched ]]'
+
+setup; print 6 > $T/count; : > $T/repoempty
+OFFLOAD_CAP_WAIT=0 run; rc=$?
+check "an empty repo list counts as busy" '(( rc == 75 )) && [[ ! -s $T/dispatched ]]'
+
+setup; print 6 > $T/count; print 1 > $T/queued
+OFFLOAD_CAP_WAIT=0 run; print 0 > $T/queued; OFFLOAD_CAP_WAIT=0 run; rc=$?
+check "a cached busy verdict holds for the next dispatcher" '(( rc == 75 )) && [[ ! -s $T/dispatched && $(wc -l < $T/repocalls) -eq 1 ]]'
+
+setup; print 6 > $T/count
+TMO=60 OFFLOAD_CAP_WAIT=0 run; rc=$?
+check "a run longer than OFFLOAD_BURST_MAXMIN never bursts" '(( rc == 75 )) && [[ ! -s $T/dispatched && ! -e $T/repocalls ]]'
+
+setup; print 6 > $T/count
+TMO=20 OFFLOAD_CAP_WAIT=0 run; rc=$?
+check "a run of exactly OFFLOAD_BURST_MAXMIN may burst" '(( rc == 0 )) && [[ $(wc -l < $T/dispatched) -eq 1 ]]'
 
 setup; print 3 > $T/count
 OFFLOAD_MAX=3 OFFLOAD_BURST=5 OFFLOAD_CAP_WAIT=0 run; rc=$?
@@ -198,7 +224,7 @@ wait 2>/dev/null
 # exactly one may have dispatched; the rest are stopped with TERM.
 overs=0
 for trial in {1..3}; do
-  setup; print 9 > $T/count
+  setup; print 5 > $T/count
   sed -i.bak 's|cat \$T/count|sleep 0.3; cat $T/count|' $T/bin/gh
   pids=()
   for k in {1..6}; do
