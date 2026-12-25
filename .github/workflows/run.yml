@@ -88,9 +88,26 @@ jobs:
             echo "---"
           } | tee "$OUT/offload.log"
           start=$(date +%s)
-          timeout --kill-after=30 "${TMO}m" bash -o pipefail -c "$CMD" 2>&1 | tee -a "$OUT/offload.log"
-          rc=${PIPESTATUS[0]}
+          # (2026-12-25 control) The command writes to the log file, not into a pipe to tee: a
+          # child it leaves behind used to hold that pipe open, so the step ran on to the job's
+          # 350-minute limit (exchange lane 8, run 51707400378). set -m puts the command in its
+          # own process group; once it exits or times out, that whole group is killed.
+          set -m
+          timeout --kill-after=30 "${TMO}m" bash -o pipefail -c "$CMD" >> "$OUT/offload.log" 2>&1 &
+          pid=$!
+          set +m
+          tail -n +1 -f --pid="$pid" "$OUT/offload.log" &
+          wait "$pid"
+          rc=$?
           secs=$(( $(date +%s) - start ))
+          left=$(pgrep -g "$pid" | wc -l)
+          if [ "$left" -gt 0 ]; then
+            kill -TERM -- "-$pid" 2>/dev/null; sleep 2; kill -KILL -- "-$pid" 2>/dev/null
+          fi
+          sleep 1  # let tail print the last lines, and the killed processes exit, before the summary
+          alive=$(ps -eo pgid=,stat= | awk -v g="$pid" '$1 == g && $2 !~ /^Z/' | wc -l)
+          echo "--- reaped $left process(es) left in the command's group" | tee -a "$OUT/offload.log"
+          echo "--- alive after the group kill: $alive" | tee -a "$OUT/offload.log"
           echo "--- rc=$rc seconds=$secs" | tee -a "$OUT/offload.log"
           printf '{"rc": %d, "seconds": %d, "commit": "%s"}\n' "$rc" "$secs" "$(git rev-parse HEAD)" > "$OUT/offload.json"
           echo "rc=$rc" >> "$GITHUB_OUTPUT"
